@@ -244,6 +244,169 @@ fn write_manifest(
     std::fs::rename(&tmp, manifest_path)
 }
 
+/// The env var the recording process sets to its code stamp (a one-line JSON object,
+/// see ledream `lerobot/recording/code_stamp.py`).
+const CODE_STAMP_ENV: &str = "DM_EPISODE_STAMP";
+const CODE_STAMP_MAX_BYTES: usize = 64 * 1024;
+
+/// The code stamp to record, from the raw `DM_EPISODE_STAMP` value: a single-line
+/// JSON object of at most 64 KiB, passed on verbatim. Err says why there is none.
+fn code_stamp_from_env(raw: Option<String>) -> Result<String, &'static str> {
+    let raw = raw.ok_or("not set")?;
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty");
+    }
+    if s.len() > CODE_STAMP_MAX_BYTES {
+        return Err("longer than 64 KiB");
+    }
+    if s.contains('\n') || s.contains('\r') {
+        return Err("not one line");
+    }
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return Err("not a JSON object");
+    }
+    // Parsed, not only shaped like an object: it goes verbatim into session.json, which
+    // must stay valid JSON whatever the caller sent.
+    if !is_json(s) {
+        return Err("not valid JSON");
+    }
+    Ok(s.to_string())
+}
+
+// A strict JSON checker (RFC 8259: literals, numbers, strings with their escapes,
+// nesting up to JSON_MAX_DEPTH), enough to keep a malformed stamp out of the
+// manifest without a JSON crate (the build is --locked).
+const JSON_MAX_DEPTH: usize = 64;
+
+fn is_json(s: &str) -> bool {
+    let b = s.as_bytes();
+    json_value(b, 0, 0).map(|i| skip_ws(b, i) == b.len()).unwrap_or(false)
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\n' | b'\r' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn json_string(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    loop {
+        match *b.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => match *b.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                b'u' => {
+                    let hex = b.get(i + 2..i + 6)?;
+                    if !hex.iter().all(|c| c.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    i += 6;
+                }
+                _ => return None,
+            },
+            c if c < 0x20 => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+fn digits(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn json_number(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match *b.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => i = digits(b, i),
+        _ => return None,
+    }
+    if b.get(i) == Some(&b'.') {
+        let j = digits(b, i + 1);
+        if j == i + 1 {
+            return None;
+        }
+        i = j;
+    }
+    if matches!(b.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        let j = digits(b, i);
+        if j == i {
+            return None;
+        }
+        i = j;
+    }
+    Some(i)
+}
+
+fn json_value(b: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > JSON_MAX_DEPTH {
+        return None;
+    }
+    let mut i = skip_ws(b, i);
+    match *b.get(i)? {
+        b'{' => {
+            i = skip_ws(b, i + 1);
+            if b.get(i) == Some(&b'}') {
+                return Some(i + 1);
+            }
+            loop {
+                i = skip_ws(b, json_string(b, skip_ws(b, i))?);
+                if b.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = skip_ws(b, json_value(b, i + 1, depth + 1)?);
+                match *b.get(i)? {
+                    b',' => i += 1,
+                    b'}' => return Some(i + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            i = skip_ws(b, i + 1);
+            if b.get(i) == Some(&b']') {
+                return Some(i + 1);
+            }
+            loop {
+                i = skip_ws(b, json_value(b, i, depth + 1)?);
+                match *b.get(i)? {
+                    b',' => i += 1,
+                    b']' => return Some(i + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => json_string(b, i),
+        b't' => b.get(i..i + 4).filter(|w| *w == b"true").map(|_| i + 4),
+        b'f' => b.get(i..i + 5).filter(|w| *w == b"false").map(|_| i + 5),
+        b'n' => b.get(i..i + 4).filter(|w| *w == b"null").map(|_| i + 4),
+        _ => json_number(b, i),
+    }
+}
+
+/// The static manifest header plus the top-level `code_stamp` object, when there is one.
+fn header_with_code_stamp(header: String, stamp: Option<&str>) -> String {
+    match stamp {
+        Some(js) => format!("{header},\n  \"code_stamp\": {js}"),
+        None => header,
+    }
+}
+
 /// Per-series static styling, applied to EACH per-episode recording so every
 /// episode file is self-contained: observation (FOLLOWER) draws as a solid line,
 /// action (LEADER) as points (Rerun's closest to dotted), and the matching
@@ -327,9 +490,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("{{\"name\": {:?}, \"width\": {}, \"height\": {}}}", name, r.width, r.height)).collect();
     let snames_json: String = a.state_names.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ");
     let anames_json: String = a.action_names.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ");
-    let manifest_header = format!(
-        "  \"fps\": {},\n  \"task\": {:?},\n  \"state_dim\": {},\n  \"action_dim\": {},\n  \"obs_align\": {},\n  \"state_names\": [{}],\n  \"action_names\": [{}],\n  \"dir\": {:?},\n  \"cameras\": [{}]",
-        a.fps, a.task, state.state_dim, state.action_dim, a.obs_align, snames_json, anames_json, a.out, cams_json.join(", ")
+    // The code it was recorded with: read once, written into the manifest header and
+    // into every episode's .rrd as the recording property `code_stamp`.
+    let code_stamp = match code_stamp_from_env(std::env::var(CODE_STAMP_ENV).ok()) {
+        Ok(js) => Some(js),
+        Err(why) => {
+            eprintln!("[recorder] WARN: no code stamp recorded ({CODE_STAMP_ENV} {why})");
+            None
+        }
+    };
+    let manifest_header = header_with_code_stamp(
+        format!(
+            "  \"fps\": {},\n  \"task\": {:?},\n  \"state_dim\": {},\n  \"action_dim\": {},\n  \"obs_align\": {},\n  \"state_names\": [{}],\n  \"action_names\": [{}],\n  \"dir\": {:?},\n  \"cameras\": [{}]",
+            a.fps, a.task, state.state_dim, state.action_dim, a.obs_align, snames_json, anames_json, a.out, cams_json.join(", ")
+        ),
+        code_stamp.as_deref(),
     );
 
     let mut eps: Vec<EpisodeRange> = Vec::new();
@@ -418,6 +593,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .recording_id(format!("episode-{}", s.episode_index))
                         .save(format!("{}/{}", a.out, file))?;
                     apply_styling(&r, &a.state_names, &a.action_names)?;
+                    if let Some(js) = &code_stamp {
+                        if let Err(e) = r.send_property("code_stamp", &rerun::TextDocument::new(js.clone())) {
+                            eprintln!("[recorder] WARN: code stamp not written into {file}: {e}");
+                        }
+                    }
                     rec = Some(r);
                     frame = 0;
                     last_cam_ts.iter_mut().for_each(|t| *t = 0); // re-log the first frame of each episode
@@ -569,7 +749,51 @@ mod tests {
         let s2 = std::fs::read_to_string(&mpath).unwrap();
         assert!(s2.contains("\"quality\": 1.5"));
         assert_eq!(s2.matches("episode_index").count(), 2);
+        assert!(is_json(&s2), "manifest is not valid JSON:\n{s2}");
+
+        // With a code stamp the header gains a top-level object and stays valid JSON.
+        let stamp = r#"{"code_branch":"main","code_commit":"0123abc","code_dirty":false,"dev_toggles":["a","b"],"stamp_source":"hub"}"#;
+        let header = header_with_code_stamp("  \"fps\": 50,\n  \"cameras\": [{\"name\": \"top\"}]".into(), Some(stamp));
+        write_manifest(mpath.to_str().unwrap(), &header, &eps, &evs).unwrap();
+        let s3 = std::fs::read_to_string(&mpath).unwrap();
+        assert!(is_json(&s3), "manifest with code_stamp is not valid JSON:\n{s3}");
+        assert!(s3.contains(&format!("\"code_stamp\": {stamp}")));
+        assert_eq!(header_with_code_stamp("  \"fps\": 50".into(), None), "  \"fps\": 50");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn code_stamp_from_env_takes_one_line_json_objects_only() {
+        let ok = r#"{"code_commit":"0123abc","stamp_source":"recorder"}"#;
+        assert_eq!(code_stamp_from_env(Some(ok.into())), Ok(ok.to_string()));
+        assert_eq!(code_stamp_from_env(Some(format!("  {ok}\n"))), Ok(ok.to_string()));
+        assert!(code_stamp_from_env(None).is_err());
+        assert!(code_stamp_from_env(Some("".into())).is_err());
+        assert!(code_stamp_from_env(Some("   ".into())).is_err());
+        assert!(code_stamp_from_env(Some("[1, 2]".into())).is_err());
+        assert!(code_stamp_from_env(Some("\"text\"".into())).is_err());
+        assert!(code_stamp_from_env(Some("{\"a\": 1,\n\"b\": 2}".into())).is_err());
+        let long = format!("{{\"a\": \"{}\"}}", "x".repeat(CODE_STAMP_MAX_BYTES));
+        assert!(code_stamp_from_env(Some(long)).is_err());
+        // Shaped like an object but not JSON: never written into the manifest.
+        for bad in [
+            r#"{"a": NaN}"#,
+            r#"{"a": Infinity}"#,
+            r#"{"a": 1,}"#,
+            r#"{"a" 1}"#,
+            r#"{"a": "x"} {"b": 2}"#,
+            r#"{"a": "unterminated}"#,
+            r#"{"a": "\q"}"#,
+            r#"{"a": 01}"#,
+            r#"{"a": tru}"#,
+            "{\"a\": \"tab\there\"}",
+        ] {
+            assert_eq!(code_stamp_from_env(Some(bad.into())), Err("not valid JSON"), "{bad}");
+        }
+        let deep = format!("{{\"a\": {}1{}}}", "[".repeat(JSON_MAX_DEPTH + 1), "]".repeat(JSON_MAX_DEPTH + 1));
+        assert_eq!(code_stamp_from_env(Some(deep)), Err("not valid JSON"));
+        let fine = r#"{"a": [1, -2.5e3, true, false, null, "\u00e9\n", {"b": {}}], "c": 0}"#;
+        assert_eq!(code_stamp_from_env(Some(fine.into())), Ok(fine.to_string()));
     }
 
     #[test]
