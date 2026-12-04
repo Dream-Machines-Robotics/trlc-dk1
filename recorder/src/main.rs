@@ -266,7 +266,137 @@ fn code_stamp_from_env(raw: Option<String>) -> Result<String, &'static str> {
     if !(s.starts_with('{') && s.ends_with('}')) {
         return Err("not a JSON object");
     }
+    // Parsed, not only shaped like an object: it goes verbatim into session.json, which
+    // must stay valid JSON whatever the caller sent.
+    if !is_json(s) {
+        return Err("not valid JSON");
+    }
     Ok(s.to_string())
+}
+
+// A strict JSON checker (RFC 8259: literals, numbers, strings with their escapes,
+// nesting up to JSON_MAX_DEPTH), enough to keep a malformed stamp out of the
+// manifest without a JSON crate (the build is --locked).
+const JSON_MAX_DEPTH: usize = 64;
+
+fn is_json(s: &str) -> bool {
+    let b = s.as_bytes();
+    json_value(b, 0, 0).map(|i| skip_ws(b, i) == b.len()).unwrap_or(false)
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\n' | b'\r' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn json_string(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    loop {
+        match *b.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => match *b.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                b'u' => {
+                    let hex = b.get(i + 2..i + 6)?;
+                    if !hex.iter().all(|c| c.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    i += 6;
+                }
+                _ => return None,
+            },
+            c if c < 0x20 => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+fn digits(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn json_number(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match *b.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => i = digits(b, i),
+        _ => return None,
+    }
+    if b.get(i) == Some(&b'.') {
+        let j = digits(b, i + 1);
+        if j == i + 1 {
+            return None;
+        }
+        i = j;
+    }
+    if matches!(b.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        let j = digits(b, i);
+        if j == i {
+            return None;
+        }
+        i = j;
+    }
+    Some(i)
+}
+
+fn json_value(b: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > JSON_MAX_DEPTH {
+        return None;
+    }
+    let mut i = skip_ws(b, i);
+    match *b.get(i)? {
+        b'{' => {
+            i = skip_ws(b, i + 1);
+            if b.get(i) == Some(&b'}') {
+                return Some(i + 1);
+            }
+            loop {
+                i = skip_ws(b, json_string(b, skip_ws(b, i))?);
+                if b.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = skip_ws(b, json_value(b, i + 1, depth + 1)?);
+                match *b.get(i)? {
+                    b',' => i += 1,
+                    b'}' => return Some(i + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            i = skip_ws(b, i + 1);
+            if b.get(i) == Some(&b']') {
+                return Some(i + 1);
+            }
+            loop {
+                i = skip_ws(b, json_value(b, i, depth + 1)?);
+                match *b.get(i)? {
+                    b',' => i += 1,
+                    b']' => return Some(i + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => json_string(b, i),
+        b't' => b.get(i..i + 4).filter(|w| *w == b"true").map(|_| i + 4),
+        b'f' => b.get(i..i + 5).filter(|w| *w == b"false").map(|_| i + 5),
+        b'n' => b.get(i..i + 4).filter(|w| *w == b"null").map(|_| i + 4),
+        _ => json_number(b, i),
+    }
 }
 
 /// The static manifest header plus the top-level `code_stamp` object, when there is one.
@@ -645,79 +775,25 @@ mod tests {
         assert!(code_stamp_from_env(Some("{\"a\": 1,\n\"b\": 2}".into())).is_err());
         let long = format!("{{\"a\": \"{}\"}}", "x".repeat(CODE_STAMP_MAX_BYTES));
         assert!(code_stamp_from_env(Some(long)).is_err());
-    }
-
-    // A small JSON checker, enough to tell a well-formed manifest from a broken one.
-    fn is_json(s: &str) -> bool {
-        let b = s.as_bytes();
-        json_value(b, 0).map(|i| skip_ws(b, i) == b.len()).unwrap_or(false)
-    }
-
-    fn skip_ws(b: &[u8], mut i: usize) -> usize {
-        while i < b.len() && matches!(b[i], b' ' | b'\n' | b'\r' | b'\t') {
-            i += 1;
+        // Shaped like an object but not JSON: never written into the manifest.
+        for bad in [
+            r#"{"a": NaN}"#,
+            r#"{"a": Infinity}"#,
+            r#"{"a": 1,}"#,
+            r#"{"a" 1}"#,
+            r#"{"a": "x"} {"b": 2}"#,
+            r#"{"a": "unterminated}"#,
+            r#"{"a": "\q"}"#,
+            r#"{"a": 01}"#,
+            r#"{"a": tru}"#,
+            "{\"a\": \"tab\there\"}",
+        ] {
+            assert_eq!(code_stamp_from_env(Some(bad.into())), Err("not valid JSON"), "{bad}");
         }
-        i
-    }
-
-    fn json_string(b: &[u8], mut i: usize) -> Option<usize> {
-        if b.get(i) != Some(&b'"') {
-            return None;
-        }
-        i += 1;
-        loop {
-            match *b.get(i)? {
-                b'\\' => i += 2,
-                b'"' => return Some(i + 1),
-                _ => i += 1,
-            }
-        }
-    }
-
-    fn json_value(b: &[u8], i: usize) -> Option<usize> {
-        let mut i = skip_ws(b, i);
-        match *b.get(i)? {
-            b'{' => {
-                i = skip_ws(b, i + 1);
-                if b.get(i) == Some(&b'}') {
-                    return Some(i + 1);
-                }
-                loop {
-                    i = skip_ws(b, json_string(b, skip_ws(b, i))?);
-                    if b.get(i) != Some(&b':') {
-                        return None;
-                    }
-                    i = skip_ws(b, json_value(b, i + 1)?);
-                    match *b.get(i)? {
-                        b',' => i += 1,
-                        b'}' => return Some(i + 1),
-                        _ => return None,
-                    }
-                }
-            }
-            b'[' => {
-                i = skip_ws(b, i + 1);
-                if b.get(i) == Some(&b']') {
-                    return Some(i + 1);
-                }
-                loop {
-                    i = skip_ws(b, json_value(b, i)?);
-                    match *b.get(i)? {
-                        b',' => i += 1,
-                        b']' => return Some(i + 1),
-                        _ => return None,
-                    }
-                }
-            }
-            b'"' => json_string(b, i),
-            _ => {
-                let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
-                    i += 1;
-                }
-                (i > start).then_some(i)
-            }
-        }
+        let deep = format!("{{\"a\": {}1{}}}", "[".repeat(JSON_MAX_DEPTH + 1), "]".repeat(JSON_MAX_DEPTH + 1));
+        assert_eq!(code_stamp_from_env(Some(deep)), Err("not valid JSON"));
+        let fine = r#"{"a": [1, -2.5e3, true, false, null, "\u00e9\n", {"b": {}}], "c": 0}"#;
+        assert_eq!(code_stamp_from_env(Some(fine.into())), Ok(fine.to_string()));
     }
 
     #[test]

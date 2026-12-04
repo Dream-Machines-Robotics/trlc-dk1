@@ -1,0 +1,28 @@
+# Unit tests of the dm_recorder crate (recorder/): the manifest writer, the
+# episode rollover rule and the code stamp check. Only for changes to the crate.
+name: recorder
+
+on:
+  pull_request:
+    paths:
+      - "recorder/**"
+      - ".github/workflows/recorder.yml"
+  push:
+    branches: [main]
+    paths:
+      - "recorder/**"
+      - ".github/workflows/recorder.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (turbojpeg, linked by build.rs)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libturbojpeg0-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: recorder -> target
+      - name: cargo test
+        run: cargo test --locked --manifest-path recorder/Cargo.toml
