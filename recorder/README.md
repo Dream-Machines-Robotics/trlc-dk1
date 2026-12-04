@@ -91,6 +91,14 @@ the whole session's grades. (A 243-episode session lost all its grades this way
 on 2026-06-29, before incremental writes.) The exit pass folds in the final
 episode + any grade racing `session_end` and deletes a last-episode discard.
 
+The code it was recorded with: the recording process passes its code stamp (a
+one-line JSON object: commit, branch, uncommitted changes, ...) in the env var
+`DM_EPISODE_STAMP`. The recorder copies it verbatim into the manifest as the
+top-level `code_stamp` and into every episode `.rrd` as the recording property
+`code_stamp` (a text document under `/__properties/code_stamp`). Without a valid
+value (unset, not one line, not an object, over 64 KiB) it logs one warning and
+records neither.
+
 ### Rig test (the remaining validation)
 `make build-recorder && make record-pubsub ARM=both` → record 3 episodes (commit /
 discard / grade), Q out. Confirm: arm feel hitch-free at episode start vs `make
