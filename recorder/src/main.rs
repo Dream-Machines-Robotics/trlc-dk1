@@ -14,14 +14,17 @@
 //!
 //! The `.rrd` is converted to LeRobot v3 later by `rrd_to_lerobot.py` (`make export`).
 
+mod durable_close;
 mod ring;
 mod tj;
+use durable_close::{invalid, Seal};
 use ring::{CameraRingReader, StateRingReader};
 use tj::TjCompressor;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +58,7 @@ struct Args {
     // Record-time observation-alignment mode (0/1), passed through to the
     // manifest for provenance (the export applies its own deterministic rule).
     obs_align: u8,
+    durable_close: bool,
 }
 
 fn parse_args() -> Args {
@@ -70,6 +74,7 @@ fn parse_args() -> Args {
         state_names: vec![],
         action_names: vec![],
         obs_align: 0,
+        durable_close: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -101,6 +106,7 @@ fn parse_args() -> Args {
             "--state-names" => a.state_names = val().split(',').map(|s| s.to_string()).collect(),
             "--action-names" => a.action_names = val().split(',').map(|s| s.to_string()).collect(),
             "--obs-align" => a.obs_align = val().parse().unwrap_or(0),
+            "--durable-close" => a.durable_close = true,
             other => panic!("unknown arg {other}"),
         }
     }
@@ -278,6 +284,10 @@ fn apply_styling(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().skip(1).eq(["--capabilities"]) {
+        println!("durable-close-v1");
+        return Ok(());
+    }
     let mut a = parse_args();
     unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t); }
     unsafe { libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t); }
@@ -316,10 +326,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let ev = Arc::new(Events::default());
-    spawn_event_thread(&a.event_socket, ev.clone());
+    if !a.durable_close {
+        spawn_event_thread(&a.event_socket, ev.clone());
+    }
 
     let tjc = TjCompressor::new();
     std::fs::create_dir_all(&a.out)?;  // --out is now a DIRECTORY of per-episode .rrd files
+    if a.durable_close {
+        durable_close::sync_parent(Path::new(&a.out))?;
+    }
 
     // Static manifest fields, rendered once — write_manifest only re-renders the
     // per-episode list (the one part that changes during a session).
@@ -341,8 +356,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_cam_ts = vec![0u64; cams.len()]; // per-cam last-logged capture ts (dedup)
     let mut consumed = state.write_idx(); // skip pre-existing slots
     let mut manifest_gen: u64 = 0; // event generation covered by the last manifest write
+    let mut durable_writer: Option<durable_close::Writer> = None;
+    let mut first_write_idx = 0;
+    let mut pending_seal: Option<(Seal, SocketAddr)> = None;
+    let mut last_sealed = None;
+    let durable_socket = a.durable_close
+        .then(|| durable_close::bind_socket(&a.event_socket)).transpose()?;
 
     while !SESSION_END.load(Ordering::SeqCst) {
+        if let Some(socket) = &durable_socket {
+            let mut buf = [0u8; 512];
+            match socket.recv_from(&mut buf) {
+                Ok((n, _)) if &buf[..n] == b"session_end" => break,
+                Ok((n, address)) if address.as_pathname().is_some() => {
+                    if &buf[..n] == b"ready" {
+                        let _ = socket.send_to_addr(b"durable-close-v1", &address);
+                        continue;
+                    }
+                    let message = std::str::from_utf8(&buf[..n])?;
+                    let words = message.split_whitespace().collect::<Vec<_>>();
+                    let seal = Seal::parse(&words)?;
+                    if Some(seal) == last_sealed {
+                        seal.ack(socket, &address);
+                    } else {
+                        if pending_seal.as_ref().is_some_and(|(pending, _)| seal != *pending)
+                            || last_sealed.is_some_and(|last| seal.episode <= last.episode)
+                        {
+                            return Err(invalid("conflicting seal or already closed trial").into());
+                        }
+                        pending_seal = Some((seal, address));
+                    }
+                }
+                Ok(_) => return Err(invalid("seal sender must bind a reply socket").into()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
         // A grade/discard arrived since the last manifest write (typically the
         // operator grading the just-finished take while the ring is idle) →
         // persist it now. Load the generation BEFORE rendering: an event that
@@ -356,7 +406,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             manifest_gen = g;
         }
         let w = state.write_idx();
+        if let Some((seal, _)) = pending_seal.as_ref() {
+            if w > seal.end {
+                return Err(invalid("publisher advanced beyond authorized trial cutoff").into());
+            }
+            if consumed == seal.end {
+                let (seal, address) = pending_seal.take().expect("seal pending");
+                let out = Path::new(&a.out);
+                if let Some(c) = cur.take() {
+                    seal.validate_consumed(c.index, first_write_idx, consumed, c.num_frames)?;
+                    let destination = out.join(&c.file);
+                    let bytes = durable_writer.take().expect("durable writer open").finish(
+                        rec.take().expect("recording stream open"),
+                        seal.grade.map(|_| destination.as_path()),
+                    )?;
+                    if let Some(grade) = seal.grade {
+                        let mut evs = ev.state.lock().unwrap();
+                        evs.grades.insert(c.index, grade.into());
+                        let (file, start_ns, end_ns) = (c.file.clone(), c.start_ts_ns, c.end_ts_ns);
+                        eps.push(c);
+                        write_manifest(&a.manifest, &manifest_header, &eps, &evs)?;
+                        let manifest = Path::new(&a.manifest);
+                        std::fs::File::open(manifest)?.sync_all()?;
+                        durable_close::sync_parent(manifest)?;
+                        durable_close::publish_receipt(out, seal, &file, bytes, start_ns, end_ns)?;
+                    }
+                } else if seal.grade.is_some() || seal.first != seal.end {
+                    return Err(invalid("trial to seal has no recording").into());
+                }
+                max_index_started = seal.episode;
+                last_sealed = Some(seal);
+                seal.ack(durable_socket.as_ref().expect("durable socket"), &address);
+            }
+        }
         if w < consumed {
+            if a.durable_close {
+                return Err(invalid("state ring reset while recording").into());
+            }
             // write_idx went backwards → the ring was re-created under us (a
             // different session re-using the shm name). Resync rather than
             // underflowing the unsigned subtraction (and don't emit garbage).
@@ -368,13 +454,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if w - consumed > state.ring_size {
+            if a.durable_close {
+                return Err(invalid("unread trial samples were overwritten").into());
+            }
             drops += (w - consumed) - state.ring_size;
             consumed = w - state.ring_size;
         }
         for idx in consumed..w {
             let s = match state.read_index(idx) {
+                Some(s) if a.durable_close && s.seq != idx => {
+                    return Err(invalid("unexpected trial sample sequence").into());
+                }
                 Some(s) => s,
                 None => {
+                    if a.durable_close {
+                        return Err(invalid("could not read trial sample").into());
+                    }
                     drops += 1;
                     continue;
                 }
@@ -387,8 +482,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // episode_transition).
             match episode_transition(cur.as_ref().map(|c| c.index), max_index_started, s.episode_index) {
                 Transition::Continue => {}
+                Transition::Skip if a.durable_close => {
+                    return Err(invalid("publisher wrote to a sealed trial").into());
+                }
                 Transition::Skip => continue,
                 Transition::Rollover => {
+                    if a.durable_close && cur.is_some() {
+                        return Err(invalid("new trial started before the previous seal").into());
+                    }
                     if let Some(r) = rec.take() {
                         let _ = r.flush_blocking(); // close the prior episode's file
                     }
@@ -414,9 +515,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         manifest_gen = gen_now;
                     }
                     let file = format!("episode_{:03}.rrd", s.episode_index);
-                    let r = rerun::RecordingStreamBuilder::new("dm_record")
-                        .recording_id(format!("episode-{}", s.episode_index))
-                        .save(format!("{}/{}", a.out, file))?;
+                    let stream = rerun::RecordingStreamBuilder::new("dm_record")
+                        .recording_id(format!("episode-{}", s.episode_index));
+                    let r = if a.durable_close {
+                        let (r, writer) = durable_close::Writer::open(Path::new(&a.out), &file, stream)?;
+                        durable_writer = Some(writer);
+                        first_write_idx = idx;
+                        r
+                    } else {
+                        stream.save(format!("{}/{}", a.out, file))?
+                    };
                     apply_styling(&r, &a.state_names, &a.action_names)?;
                     rec = Some(r);
                     frame = 0;
@@ -505,6 +613,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             frame += 1;
         }
         consumed = w;
+    }
+    if a.durable_close {
+        // A safety stop or lost controller can leave an unsealed partial file.
+        // Only an explicit completed seal can make it a learner input.
+        return Ok(());
     }
     if let Some(c) = cur.take() {
         eps.push(c);

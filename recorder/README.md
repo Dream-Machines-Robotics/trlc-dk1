@@ -41,6 +41,8 @@ re-exportable parameter (re-export with a different rule, no re-recording).
 ## Build / test
 ```bash
 make build-recorder                 # cargo build --release (system libturbojpeg)
+# headless durable trial close (synthetic shared-memory rings)
+python3 trlc-dk1/recorder/tests/test_durable_close.py
 # headless end-to-end (real cameras, no motors): record -> .rrd + manifest
 .venv/bin/python trlc-dk1/recorder/tests/e2e_headless.py
 # export a session -> LeRobot v3 (auto-creates a rerun-0.33 venv)
@@ -90,6 +92,19 @@ a stuck flush, panic, power) loses at most the in-flight episode's entry, never
 the whole session's grades. (A 243-episode session lost all its grades this way
 on 2026-06-29, before incremental writes.) The exit pass folds in the final
 episode + any grade racing `session_end` and deletes a last-episode discard.
+
+## Acknowledged trial close
+
+Launch a fresh recorder with `--durable-close` to opt in. The controller
+binds a private reply socket and waits for `ready` → `durable-close-v1` before
+publishing. At Stop it fences in-flight state writes. On grade or discard it sends
+`seal <attempt_index> <first_write_idx> <end_write_idx_exclusive> <0|1|discard>`.
+The recorder checks every requested state slot, flushes the encoder and footer,
+syncs the RRD and manifest, and commits `episode_<N>.closed.json`. Only then does
+it reply `sealed <attempt_index> <first_write_idx> <end_write_idx_exclusive>`.
+An identical retry replays that acknowledgement. Discard acknowledges the cutoff
+without publishing a recording. Failed seals never authorize an episode for
+learning. Current manual/evaluation rollovers continue to use their own protocol.
 
 ### Rig test (the remaining validation)
 `make build-recorder && make record-pubsub ARM=both` → record 3 episodes (commit /
