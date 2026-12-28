@@ -190,7 +190,7 @@ def connect(monkeypatch):
     monkeypatch.setattr(rt_robot, "DK1RobotRT", _RecordingRT)
     for name in ["DM_DEV_TOGGLES", "LEFT_FOLLOWER_PORT", "RIGHT_FOLLOWER_PORT",
                  *sa.KP_ENV.values(), *sa.KD_ENV.values(), *sa.GRIPPER_TORQUE_ENV.values(),
-                 sa.CLOSE_TARGET_ENV, sg.TORQUE_ENV, sg.CLOSE_TARGET_ENV, "DM_TELEOP_LOG_DIR"]:
+                 sa.CLOSE_TARGET_ENV, sg.TORQUE_ENV, sg.CLOSE_TARGET_ENV, "DM_TELEMETRY_DIR"]:
         monkeypatch.delenv(name, raising=False)
 
     def _connect(label="", port="/dev/ttyFAKE0", **env):

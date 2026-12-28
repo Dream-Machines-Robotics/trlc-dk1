@@ -98,7 +98,7 @@ class DK1Follower(Robot):
         self.serial_device = None
         self.bus_connected = False
         self._rt_robot = None  # DK1RobotRT instance when using rt_impedance mode
-        self._telemetry = None  # telemetry.FollowerTelemetry while a detailed teleop log runs
+        self._telemetry = None  # telemetry.FollowerTelemetry while a telemetry log runs
         # Runtime copy of config.disable_torque_on_disconnect — see
         # set_disable_torque_on_disconnect(). Reset to the config value on connect().
         self._disable_torque_on_disconnect = config.disable_torque_on_disconnect
@@ -216,8 +216,8 @@ class DK1Follower(Robot):
                          "arm_kd": np.array(arm.kd, dtype=np.float64),
                          "joint_torque_limits": np.array(arm.torque_limit, dtype=np.float64)}
             stiff_arm.log_on(str(self), side, arm, strong_torque)
-        # Dev toggle teleop-telemetry (telemetry.py): only in a hub quick teleop
-        # session, which names the log folder. None = off, nothing changes.
+        # Dev toggle richer-telemetry (telemetry.py): only in a run of the hub, which
+        # names the log folder. None = off, nothing changes.
         log_dir = telemetry.log_dir()
         rt_config = DK1RobotConfig(
             serial_port=self.config.port,

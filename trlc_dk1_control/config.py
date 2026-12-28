@@ -129,7 +129,7 @@ class DK1RobotConfig:
     # accepted up to 1.10, and the reported position is not clamped at 1.0.
     strong_gripper_torque_nm: float = 0.0
     # Per-cycle telemetry ring in the RT loop (csrc/telemetry.h), drained by
-    # lerobot_robot_trlc_dk1/telemetry.py for detailed teleop logs. Off by default.
+    # lerobot_robot_trlc_dk1/telemetry.py for telemetry logs. Off by default.
     telemetry: bool = False
     DM4310_TORQUE_CONSTANT: float = 0.945  # Nm/A
     EMIT_VELOCITY_SCALE: float = 100.0     # rad/s multiplier for EMIT mode
