@@ -1,15 +1,15 @@
-"""Detailed teleop logs: the follower's per-cycle RT telemetry, written to disk.
+"""Detailed telemetry logs: the follower's per-cycle RT telemetry, written to disk.
 
-Behind the session dev toggle ``teleop-telemetry`` (dreamhub/dev-toggles.json),
-and only where the hub asked for it: the hub sets ``DM_TELEOP_LOG_DIR`` for a
-quick teleop session (`make teleop`) whose starter has the toggle on. Both must
-be set, so recordings and rollouts never log, whatever toggles they carry.
+Behind the session dev toggle ``richer-telemetry`` (dreamhub/dev-toggles.json),
+and only where the hub asked for it: for every run that moves the arms (teleop,
+recording, policy runs, move to rest) and whose starter has the toggle on, the hub
+sets ``DM_TELEMETRY_DIR``. Both must be set, so a command started by hand never logs.
 
 When on, each follower arm's RT loop keeps one telemetry slot per control cycle
 (csrc/telemetry.h, 250 Hz) and a :class:`FollowerTelemetry` thread drains it ten
 times a second into numbered ``.npy`` chunks. Plain numpy on purpose: the VR
 teleop process runs without pyarrow, so the hub converts the chunks to Parquet
-when the session ends (dreamhub/backend/dm_hub/teleop_telemetry.py). A chunk is
+when the run ends (dreamhub/backend/dm_hub/telemetry.py). A chunk is
 written to a temporary name and renamed, so a crash loses at most the rows of
 the chunk being filled (about 10 s).
 
@@ -31,8 +31,8 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-TOGGLE = "teleop-telemetry"
-DIR_ENV = "DM_TELEOP_LOG_DIR"
+TOGGLE = "richer-telemetry"
+DIR_ENV = "DM_TELEMETRY_DIR"
 # About 10 s at 250 Hz per chunk: what a crash can lose at most.
 ROWS_PER_CHUNK = 2500
 DRAIN_PERIOD_S = 0.1
@@ -44,10 +44,10 @@ def toggle_on(environ: dict[str, str] | None = None) -> bool:
 
 
 def log_dir(environ: dict[str, str] | None = None) -> Path | None:
-    """The session's log folder when detailed logging is on for this process, else None.
+    """The run's log folder when detailed logging is on for this process, else None.
 
     On needs the toggle in ``DM_DEV_TOGGLES`` and an existing folder in
-    ``DM_TELEOP_LOG_DIR`` (the hub makes it). Never raises."""
+    ``DM_TELEMETRY_DIR`` (the hub makes it). Never raises."""
     env = os.environ if environ is None else environ
     raw = env.get(DIR_ENV, "").strip()
     if not raw or not toggle_on(env):
@@ -55,7 +55,7 @@ def log_dir(environ: dict[str, str] | None = None) -> Path | None:
     path = Path(raw)
     if not path.is_dir():
         logger.warning(
-            "dev toggle %s is on, but %s=%s is not a folder: no detailed log", TOGGLE, DIR_ENV, raw
+            "dev toggle %s is on, but %s=%s is not a folder: no telemetry log", TOGGLE, DIR_ENV, raw
         )
         return None
     return path
@@ -79,8 +79,9 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
 class ChunkWriter:
     """Rows of one stream as ``<dir>/<stream>.<pid>.<seq>.npy`` chunks of a fixed dtype.
 
-    The pid keeps two processes of one session apart (the teleop, then the Makefile
-    recipe's park when teleop ends by itself).
+    The pid keeps two processes of one run apart (the teleop, then the Makefile
+    recipe's park when teleop ends by itself). A second writer of the same stream in
+    one process (an arm connected again) numbers on, so it never overwrites a chunk.
     Not thread-safe: one writer thread per stream."""
 
     def __init__(self, directory: Path, stream: str, dtype: np.dtype, rows_per_chunk: int = ROWS_PER_CHUNK):
@@ -89,7 +90,7 @@ class ChunkWriter:
         self.dtype = np.dtype(dtype)
         self.rows_per_chunk = max(1, int(rows_per_chunk))
         self._pid = os.getpid()
-        self._seq = 0
+        self._seq = len(list(self.directory.glob(f"{stream}.{self._pid}.*.npy")))
         self._parts: list[np.ndarray] = []
         self._buffered = 0
         self.rows = 0
@@ -190,7 +191,7 @@ class FollowerTelemetry(threading.Thread):
             return True
         except Exception as e:  # noqa: BLE001 - logging must never touch the arm
             self.error = f"{type(e).__name__}: {e}"
-            logger.error("detailed teleop log %s stopped: %s", self.stream, self.error)
+            logger.error("telemetry log %s stopped: %s", self.stream, self.error)
             return False
 
     def close(self, timeout: float = 1.0) -> None:
@@ -203,14 +204,16 @@ class FollowerTelemetry(threading.Thread):
         if self.is_alive():
             self.join(timeout)
         if self.is_alive():
+            # No summary either: it would wait for the same disk.
             self.error = self.error or f"the drain thread did not stop within {timeout:.1f} s (disk?)"
-        else:
-            if self.error is None:
-                self._step()
-            try:
-                self._writer.flush()
-            except Exception as e:  # noqa: BLE001
-                self.error = self.error or f"{type(e).__name__}: {e}"
+            logger.error("telemetry log %s: %s", self.stream, self.error)
+            return
+        if self.error is None:
+            self._step()
+        try:
+            self._writer.flush()
+        except Exception as e:  # noqa: BLE001
+            self.error = self.error or f"{type(e).__name__}: {e}"
         try:
             write_json(
                 self.directory / f"{self.stream}.{os.getpid()}.summary.json",
@@ -223,7 +226,7 @@ class FollowerTelemetry(threading.Thread):
                 },
             )
         except OSError as e:
-            logger.error("detailed teleop log %s: could not write its summary: %s", self.stream, e)
+            logger.error("telemetry log %s: could not write its summary: %s", self.stream, e)
 
 
 # RtLoopConfig fields worth keeping with the data (constant for the session).
@@ -274,7 +277,7 @@ def start_follower(rt_robot, directory: Path, label: str, rt_config: Any = None)
     stream = follower_stream(label)
     try:
         if not rt_robot.telemetry_enabled():
-            logger.warning("detailed teleop log %s: the RT loop has no telemetry (old native build?)", stream)
+            logger.warning("telemetry log %s: the RT loop has no telemetry (old native build?)", stream)
             return None
         meta: dict[str, Any] = {
             "stream": stream,
@@ -297,8 +300,8 @@ def start_follower(rt_robot, directory: Path, label: str, rt_config: Any = None)
         write_json(Path(directory) / f"{stream}.{os.getpid()}.meta.json", meta)
         t = FollowerTelemetry(rt_robot, Path(directory), stream, slot_dtype())
         t.start()
-        logger.info("detailed teleop log: %s at every RT cycle into %s", stream, directory)
+        logger.info("telemetry log: %s at every RT cycle into %s", stream, directory)
         return t
     except Exception as e:  # noqa: BLE001 - never stop the arm for a log
-        logger.error("detailed teleop log %s could not start: %s", stream, e)
+        logger.error("telemetry log %s could not start: %s", stream, e)
         return None

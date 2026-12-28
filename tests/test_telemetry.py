@@ -1,4 +1,4 @@
-"""Detailed teleop logs (lerobot_robot_trlc_dk1/telemetry.py): when they are on, the
+"""Telemetry logs (lerobot_robot_trlc_dk1/telemetry.py): when they are on, the
 chunk files, and the follower drain against a fake RT ring. No hardware. The RT
 ring itself is tested in csrc/tests/test_telemetry.cpp."""
 
@@ -25,7 +25,7 @@ DTYPE = tm.dtype_from_fields(FIELDS, ITEMSIZE)
 def test_on_needs_the_toggle_and_the_hub_folder(tmp_path):
     on = {"DM_DEV_TOGGLES": f"strong-grip,{tm.TOGGLE}", tm.DIR_ENV: str(tmp_path)}
     assert tm.log_dir(on) == tmp_path
-    # A recording or rollout gets no folder from the hub: off, whatever its toggles.
+    # A command started by hand gets no folder from the hub: off, whatever its toggles.
     assert tm.log_dir({"DM_DEV_TOGGLES": tm.TOGGLE}) is None
     assert tm.log_dir({**on, tm.DIR_ENV: ""}) is None
     # The folder without the toggle: off.
@@ -69,6 +69,16 @@ def test_chunk_writer_writes_numbered_chunks(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
     with pytest.raises(ValueError):
         w.append(np.zeros(3, dtype=np.float32))
+
+
+def test_a_second_writer_in_one_process_numbers_on(tmp_path):
+    for start in (0, 50):  # the arm disconnects and connects again
+        w = tm.ChunkWriter(tmp_path, "follower", DTYPE)
+        w.append(_rows(start, 50))
+        w.flush()
+    files = sorted(tmp_path.glob("follower.*.npy"))
+    assert len(files) == 2
+    assert list(np.concatenate([np.load(f) for f in files])["loop_count"]) == list(range(100))
 
 
 class FakeRing:
@@ -194,6 +204,7 @@ def test_close_never_shares_the_writer_with_a_stuck_thread(tmp_path):
     t.close(timeout=0.2)
     assert time.monotonic() - t0 < 1.0  # the arm is not held up
     assert "did not stop" in t.error
+    assert not list(tmp_path.glob("*.summary.json"))  # it would wait for the same disk
     gate.set()
     t.join(2)
 
