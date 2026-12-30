@@ -1,4 +1,7 @@
-"""Stiff arm, asymmetric: one tuning profile for pushing tasks (both followers).
+"""Stiffer arm joints: the symmetric multiplier (dev toggle ``stiff-arm``, at the end of
+this file) and the older per-arm profile (dev toggle ``stiff-arm-asymmetric``, archived).
+
+Stiff arm, asymmetric: one tuning profile for pushing tasks (both followers).
 
 Behind the session dev toggle ``stiff-arm-asymmetric`` (dreamhub/dev-toggles.json),
 read from ``DM_DEV_TOGGLES`` like strong grip. Written for inserting zip ties with
@@ -43,6 +46,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from trlc_dk1_control.config import DM4310_T_MAX, DM4340_T_MAX, KD_MAX, KP_MAX
@@ -207,3 +211,77 @@ def log_on(who: str, side: str | None, arm: ArmSettings | None, gripper_torque_n
         return
     logger.warning("%s: Stiff arm ON (%s): kp=%s kd=%s, torque trip %s Nm, gripper limit %.2f Nm",
                    who, which, _fmt(arm.kp), _fmt(arm.kd), _fmt(arm.torque_limit), gripper_torque_nm)
+
+
+# --- stiff-arm: one multiplier for every arm joint of both followers -------------------
+#
+# Session dev toggle ``stiff-arm`` (ledream docs/notes/stiff_arm.md). kp of joints 1 to 6
+# times one factor, the same on both arms. The hub sets the factor for evaluations only
+# (DM_STIFF_ARM_FACTOR); without it, or at 1, nothing is passed and the arm runs exactly as
+# without the toggle. Grippers, the over-torque trip and every other limit are untouched.
+# The gains go out in each MIT frame, nothing is stored in a motor: the next program that
+# connects sends its own.
+
+FACTOR_TOGGLE = "stiff-arm"
+FACTOR_ENV = "DM_STIFF_ARM_FACTOR"
+MAX_FACTOR = 3.0
+
+
+@dataclass(frozen=True)
+class ScaledGains:
+    factor: float
+    kp: tuple[float, ...]
+    kd: tuple[float, ...]
+    kp_capped: tuple[int, ...]  # joints (1 to 6) that stop getting stiffer at KP_MAX
+    kd_capped: tuple[int, ...]  # joints whose damping cannot follow the stiffness (KD_MAX)
+
+
+def factor(environ: dict[str, str] | None = None) -> float:
+    """The run's stiffness multiplier, 1.0 = off. A bad value is 1.0 with a warning (the
+    hub refuses one before the run; this never stops a run)."""
+    env = os.environ if environ is None else environ
+    if FACTOR_TOGGLE not in {n.strip() for n in env.get("DM_DEV_TOGGLES", "").split(",")}:
+        return 1.0
+    raw = env.get(FACTOR_ENV, "").strip()
+    if not raw:
+        return 1.0
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not 1.0 <= value <= MAX_FACTOR:  # also false for nan
+        logger.warning("dev toggle %s: %s must be from 1 to %g, got %r. The arms keep their normal stiffness",
+                       FACTOR_TOGGLE, FACTOR_ENV, MAX_FACTOR, raw)
+        return 1.0
+    if value > 1.0 and toggle_on(env):
+        logger.warning("dev toggles %s and %s are both on: %s's values win", FACTOR_TOGGLE, TOGGLE, TOGGLE)
+        return 1.0
+    return value
+
+
+def scaled_gains(f: float, kp: Sequence[float], kd: Sequence[float]) -> ScaledGains:
+    """kp times ``f``; kd times the square root of ``f``, which keeps the damping ratio.
+    Both stop at what the motor's MIT frame carries (kp 500, kd 5, DM4310 and DM4340 alike)."""
+    want_kp = [float(k) * f for k in kp]
+    want_kd = [float(k) * math.sqrt(f) for k in kd]
+    return ScaledGains(
+        factor=f,
+        kp=tuple(min(k, KP_MAX) for k in want_kp),
+        kd=tuple(min(k, KD_MAX) for k in want_kd),
+        kp_capped=tuple(i for i, k in enumerate(want_kp, 1) if k > KP_MAX),
+        kd_capped=tuple(i for i, k in enumerate(want_kd, 1) if k > KD_MAX),
+    )
+
+
+def log_scaled(who: str, g: ScaledGains, base_kp: Sequence[float]) -> None:
+    """The start-of-run lines for one follower (follower.py _connect_rt)."""
+    logger.warning("%s: Stiff arm x%g: kp=%s kd=%s, grippers and safety limits unchanged",
+                   who, g.factor, _fmt(g.kp), _fmt(tuple(round(k, 2) for k in g.kd)))
+    if g.kp_capped:
+        reached = ", ".join(f"joint {j} at x{KP_MAX / float(base_kp[j - 1]):.2g}" for j in g.kp_capped)
+        logger.warning("%s: Stiff arm NOT uniform: x%g asked, but the motor's limit (kp %g) is reached: %s",
+                       who, g.factor, KP_MAX, reached)
+    if g.kd_capped:
+        logger.warning("%s: Stiff arm: damping of joint(s) %s is at the motor's limit (kd %g), so they are "
+                       "less damped than normal and can shake",
+                       who, ", ".join(map(str, g.kd_capped)), KD_MAX)
