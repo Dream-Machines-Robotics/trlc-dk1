@@ -160,6 +160,9 @@ class DK1Follower(Robot):
                     "acceleration guard only exists in the rt_impedance C++ loop.",
                     self.config.joint_accel_limit,
                 )
+            if stiff_arm.factor() != 1.0:
+                logger.warning("dev toggle stiff-arm is IGNORED in control_mode='pos_vel': the arms keep "
+                               "their normal stiffness.")
             self.serial_device = serial.Serial(
                 self.config.port, 921600, timeout=0.5)
             time.sleep(0.5)
@@ -216,6 +219,15 @@ class DK1Follower(Robot):
                          "arm_kd": np.array(arm.kd, dtype=np.float64),
                          "joint_torque_limits": np.array(arm.torque_limit, dtype=np.float64)}
             stiff_arm.log_on(str(self), side, arm, strong_torque)
+        # Dev toggle stiff-arm: every joint's kp times one factor, the same on both arms.
+        # 1.0 = off: nothing is passed.
+        factor = stiff_arm.factor()
+        if factor != 1.0:
+            normal = DK1RobotConfig()
+            scaled = stiff_arm.scaled_gains(factor, normal.arm_kp, normal.arm_kd)
+            gains = {"arm_kp": np.array(scaled.kp, dtype=np.float64),
+                     "arm_kd": np.array(scaled.kd, dtype=np.float64)}
+            stiff_arm.log_scaled(str(self), scaled, normal.arm_kp)
         # Dev toggle richer-telemetry (telemetry.py): only in a run of the hub, which
         # names the log folder. None = off, nothing changes.
         log_dir = telemetry.log_dir()
