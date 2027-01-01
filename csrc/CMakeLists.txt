@@ -73,6 +73,7 @@ endif()
 nanobind_add_module(_trlc_dk1_rt
     bindings.cpp
     serial_port.cpp
+    can_bus.cpp
     rt_utils.cpp
     gravity_comp.cpp
     control_loop.cpp
@@ -133,7 +134,7 @@ if(BUILD_TESTS)
 
     # The RT loop end to end against a fake motor bus on a pty (Linux/macOS).
     add_executable(test_rt_never_blocks tests/test_rt_never_blocks.cpp
-        serial_port.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
+        serial_port.cpp can_bus.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
     target_include_directories(test_rt_never_blocks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(MUJOCO_INCLUDE_DIR)
         target_include_directories(test_rt_never_blocks PRIVATE ${MUJOCO_INCLUDE_DIR})
@@ -148,7 +149,7 @@ if(BUILD_TESTS)
 
     # Per-cycle telemetry: decode, ring, and the loop against the same fake bus.
     add_executable(test_telemetry tests/test_telemetry.cpp
-        serial_port.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
+        serial_port.cpp can_bus.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
     target_include_directories(test_telemetry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(MUJOCO_INCLUDE_DIR)
         target_include_directories(test_telemetry PRIVATE ${MUJOCO_INCLUDE_DIR})
@@ -160,9 +161,24 @@ if(BUILD_TESTS)
     target_compile_options(test_telemetry PRIVATE -UNDEBUG)
     add_test(NAME test_telemetry COMMAND test_telemetry)
 
+    # What an arm can differ in (bus, motor ranges, start, gripper stops), against seven
+    # motors in memory: no pty, no device.
+    add_executable(test_arm_capabilities tests/test_arm_capabilities.cpp
+        serial_port.cpp can_bus.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
+    target_include_directories(test_arm_capabilities PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(MUJOCO_INCLUDE_DIR)
+        target_include_directories(test_arm_capabilities PRIVATE ${MUJOCO_INCLUDE_DIR})
+    endif()
+    if(MUJOCO_LIBRARY)
+        target_link_libraries(test_arm_capabilities PRIVATE ${MUJOCO_LIBRARY})
+    endif()
+    target_link_libraries(test_arm_capabilities PRIVATE Threads::Threads)
+    target_compile_options(test_arm_capabilities PRIVATE -UNDEBUG)
+    add_test(NAME test_arm_capabilities COMMAND test_arm_capabilities)
+
     # Over-torque trip on joints 1-3 with the stiff-arm-asymmetric limit, same fake bus.
     add_executable(test_torque_trip tests/test_torque_trip.cpp
-        serial_port.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
+        serial_port.cpp can_bus.cpp rt_utils.cpp gravity_comp.cpp control_loop.cpp)
     target_include_directories(test_torque_trip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(MUJOCO_INCLUDE_DIR)
         target_include_directories(test_torque_trip PRIVATE ${MUJOCO_INCLUDE_DIR})

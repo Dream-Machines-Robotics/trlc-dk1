@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 # life of the process instead of being freed under it.
 _ABANDONED_LOOPS: list = []
 
-# Default motor configuration matching motor_chain.py
-_DEFAULT_MOTORS = [
+# Default motor configuration matching motor_chain.py: a DK1's seven motors.
+DEFAULT_MOTORS = _DEFAULT_MOTORS = [
     {"name": "joint_1", "type": "DM4340",  "slave_id": 0x01, "master_id": 0x11},
     {"name": "joint_2", "type": "DM4340",  "slave_id": 0x02, "master_id": 0x12},
     {"name": "joint_3", "type": "DM4340",  "slave_id": 0x03, "master_id": 0x13},
@@ -58,6 +58,11 @@ class DK1RobotRT:
         self._loop = None
         self._warned_no_accel_guard = False
         self._warned_no_release_toggle = False
+        # What the gripper motor last acknowledged when the loop stopped (gripper_ctrl_mode).
+        self.last_gripper_ctrl_mode = -1
+        # Did the loop's thread end at the last disconnect()? False for one that was abandoned
+        # (a wedged bus): it may still send.
+        self.last_stop_ok = True
         # Loop-progress watchdog for health_problems(): (loop_count, monotonic time)
         # of the last health read that saw the count advance.
         self._last_progress: tuple[int, float] | None = None
@@ -83,15 +88,43 @@ class DK1RobotRT:
             "DM4340_48V": MotorType.DM4340_48V,
         }
 
+        # The arm's own motors where it names them (config.motors), else a DK1's.
+        self._motors = list(config.motors) if config.motors is not None else _DEFAULT_MOTORS
+        if len(self._motors) != 7:
+            raise ValueError(f"an arm has 7 motors (6 joints and the gripper), got {len(self._motors)}")
         motors = []
-        for m in _DEFAULT_MOTORS:
+        for m in self._motors:
             desc = MotorDescriptor()
             desc.name = m["name"]
             desc.type = motor_type_map[m["type"]]
             desc.slave_id = m["slave_id"]
             desc.master_id = m["master_id"]
+            for key in ("q_max", "dq_max", "tau_max"):
+                # Only for a motor whose own range differs from its type's.
+                if m.get(key):
+                    setattr(desc, key, float(m[key]))
             motors.append(desc)
         rt_cfg.motors = motors
+
+        # What this arm differs from a DK1 in. Set only where it does, so a DK1 never
+        # touches these fields (an extension built before them raises here, loudly, only
+        # for an arm that needs them).
+        joint_scale = np.asarray(config.gravity_comp_joint_scale, dtype=np.float64)
+        for name, value, dk1 in (
+            ("transport", str(config.transport), "serial"),
+            ("open_settle_ms", int(config.open_settle_ms), 500),
+            ("write_joint_mode_on_start", bool(config.write_joint_mode_on_start), True),
+            ("clear_errors_on_start", bool(config.clear_errors_on_start), False),
+            ("wrap_start_position", bool(config.wrap_start_position), False),
+            ("gripper_home_at_start", bool(config.gripper_home_at_start), True),
+            ("gripper_mode_on_stop", int(config.gripper_mode_on_stop), 0),
+            ("gripper_mit_at_start", bool(config.gripper_mit_at_start), False),
+            ("keep_on_after_failed_start", bool(config.keep_on_after_failed_start), False),
+        ):
+            if value != dk1:
+                self._set_capability(rt_cfg, name, value)
+        if not np.array_equal(joint_scale, np.ones(6)):
+            self._set_capability(rt_cfg, "gravity_comp_joint_scale", joint_scale)
 
         # Gains
         rt_cfg.default_kp = np.asarray(config.arm_kp, dtype=np.float64)
@@ -135,7 +168,7 @@ class DK1RobotRT:
                 np.array2string(accel_limits, precision=1),
             )
         rt_cfg.max_accel_per_cycle2 = accel_limits / (config.motor_thread_hz**2)
-        rt_cfg.limit_buffer = 0.05
+        rt_cfg.limit_buffer = float(config.limit_buffer)
 
         # Gravity compensation
         if config.mjcf_path:
@@ -195,6 +228,20 @@ class DK1RobotRT:
                 logger.warning("DK1RobotRT: ignoring bad LEROBOT_RT_PRIORITY=%r", prio)
 
         self._rt_cfg = rt_cfg
+
+    @staticmethod
+    def _set_capability(rt_cfg, name: str, value) -> None:
+        if not hasattr(rt_cfg, name):
+            raise RuntimeError(
+                f"The compiled RT extension is older than this arm needs (it has no {name!r}). "
+                "Rebuild it with `make rt-ext-ensure`."
+            )
+        setattr(rt_cfg, name, value)
+
+    @property
+    def config(self) -> DK1RobotConfig:
+        """The config this loop was made from."""
+        return self._config
 
     def connect(self) -> None:
         """Start the C++ RT control loop."""
@@ -267,6 +314,9 @@ class DK1RobotRT:
         and releases the GIL."""
         if self._loop is not None:
             stopped = self._loop.stop()
+            self.last_stop_ok = stopped is not False
+            mode = getattr(self._loop, "gripper_ctrl_mode", None)
+            self.last_gripper_ctrl_mode = int(mode()) if mode is not None else -1
             if stopped is False:
                 # The RT thread did not exit (a wedged bus) and was detached; it
                 # still references the loop object, so it must never be freed.
@@ -314,6 +364,51 @@ class DK1RobotRT:
             return {"pos": 0.0, "torque": 0.0}
         state = self._loop.get_gripper_state()
         return {"pos": state.pos, "torque": state.torque}
+
+    # --- A gripper whose stops the caller finds (config.gripper_home_at_start False) ---
+
+    def get_gripper_motor_state(self) -> dict[str, float]:
+        """The gripper motor itself: position (rad), speed (rad/s), torque (Nm)."""
+        if self._loop is None:
+            return {"pos": 0.0, "vel": 0.0, "torque": 0.0}
+        state = self._loop.get_gripper_motor_state()
+        return {"pos": state.pos, "vel": state.vel, "torque": state.torque}
+
+    def set_gripper_range(self, open_pos: float, closed_pos: float) -> None:
+        """Where gripper command 0 (open) and 1 (closed) are, as motor positions in rad."""
+        self._loop.set_gripper_range(float(open_pos), float(closed_pos))
+
+    def set_gripper_drive(self, drive: str) -> None:
+        """What the gripper motor gets from the next cycle on: ``"position"`` (target with
+        a speed and a current limit, motor mode 4), ``"rest"`` (no torque) or ``"mit"``
+        (the command of :meth:`command_gripper_mit`). The loop writes the control mode
+        this needs into the motor's memory when it changes."""
+        from trlc_dk1_control._trlc_dk1_rt import GripperDrive
+
+        self._loop.set_gripper_drive(
+            {"position": GripperDrive.POSITION, "rest": GripperDrive.REST, "mit": GripperDrive.MIT}[drive]
+        )
+
+    def command_gripper_mit(self, kp: float, kd: float, q: float, dq: float, tau: float) -> None:
+        """The gripper motor's MIT command while its drive is ``"mit"``. Not refreshed for
+        ``command_timeout_s``, the gripper rests."""
+        self._loop.command_gripper_mit(float(kp), float(kd), float(q), float(dq), float(tau))
+
+    def gripper_ctrl_mode(self) -> int:
+        """The control mode the gripper motor last acknowledged (1 MIT, 4 position with
+        force limit), -1 = none yet. Still readable after ``disconnect()`` through
+        :attr:`last_gripper_ctrl_mode`."""
+        return int(self._loop.gripper_ctrl_mode()) if self._loop is not None else self.last_gripper_ctrl_mode
+
+    def loop_count(self) -> int:
+        """How many cycles the loop has run: it changes with every cycle that reached the motors."""
+        return int(self._loop.get_health().loop_count) if self._loop is not None else 0
+
+    def motor_state_codes(self) -> list[int]:
+        """The state code of each motor's last reply (1 = on, 0 = off, 8 and up = a fault)."""
+        if self._loop is None:
+            return []
+        return [int(c) for c in getattr(self._loop.get_health(), "motor_state_code", [])]
 
     def get_state_at(self, ts_ns: int) -> dict | None:
         """Return joint+gripper state at-or-before ``ts_ns``, or ``None`` if unavailable.
@@ -472,10 +567,11 @@ class DK1RobotRT:
                 "24/48 V motor power, then reconnect"
             )
         elif any(health.motor_stale):
+            motors = getattr(self, "_motors", _DEFAULT_MOTORS)
             stale = [
-                _DEFAULT_MOTORS[i]["name"]
+                motors[i]["name"]
                 for i, is_stale in enumerate(health.motor_stale)
-                if is_stale and i < len(_DEFAULT_MOTORS)
+                if is_stale and i < len(motors)
             ]
             problems.append(
                 f"no recent feedback from motor(s): {', '.join(stale)} — check their "
