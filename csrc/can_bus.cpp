@@ -5,6 +5,7 @@
 #include "motor_bus.h"
 
 #include <stdexcept>
+#include <vector>
 
 #ifdef __linux__
 #include <cerrno>
@@ -35,26 +36,57 @@ class SocketCanBus : public MotorBus {
 public:
     ~SocketCanBus() override { close_bounded(0); }
 
+    void expect_replies_from(const uint16_t* ids, size_t n) override {
+        filters_.clear();
+        for (size_t i = 0; i < n; ++i) {
+            struct can_filter f = {};
+            f.can_id = ids[i] & CAN_SFF_MASK;
+            // This id exactly, as a standard data frame.
+            f.can_mask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
+            filters_.push_back(f);
+        }
+    }
+
     bool open(const std::string& device) override {
         close_bounded(0);
-        if (device.empty() || device.size() >= IFNAMSIZ) {
-            error_ = "not a CAN interface name";
-            return false;
-        }
+        what_ = nullptr;
+        errno_ = 0;
+        if (device.empty() || device.size() >= IFNAMSIZ) return fail("not a CAN interface name", 0);
         const int fd = ::socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, CAN_RAW);
-        if (fd < 0) return fail("socket");
+        if (fd < 0) return fail("socket", errno);
         struct ifreq ifr = {};
         std::memcpy(ifr.ifr_name, device.c_str(), device.size());
         if (::ioctl(fd, SIOCGIFINDEX, &ifr) < 0) {
-            fail("no such CAN interface");
+            fail("no such CAN interface", errno);
             ::close(fd);
             return false;
         }
+        const int ifindex = ifr.ifr_ifindex;
+        // An interface that is down takes no frame: say so here, not at the first write.
+        if (::ioctl(fd, SIOCGIFFLAGS, &ifr) < 0 || !(ifr.ifr_flags & IFF_UP)) {
+            fail("the CAN interface is down", 0);
+            ::close(fd);
+            return false;
+        }
+        // Only the motors' answers come in. Without this every frame another program sends
+        // on the interface is handed to this socket too, its commands to a motor included.
+        if (!filters_.empty() &&
+            ::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, filters_.data(),
+                         static_cast<socklen_t>(filters_.size() * sizeof(struct can_filter))) < 0) {
+            fail("filter", errno);
+            ::close(fd);
+            return false;
+        }
+        // The smallest send buffer the system gives: frames that the adapter does not get
+        // rid of (no motor acknowledges them) are refused here after a handful instead of
+        // piling up behind it.
+        const int small = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
         struct sockaddr_can addr = {};
         addr.can_family = AF_CAN;
-        addr.can_ifindex = ifr.ifr_ifindex;
+        addr.can_ifindex = ifindex;
         if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-            fail("bind");
+            fail("bind", errno);
             ::close(fd);
             return false;
         }
@@ -77,7 +109,7 @@ public:
             const ssize_t w = ::write(fd_, &out, sizeof(out));
             if (w == static_cast<ssize_t>(sizeof(out))) return true;
             if (w < 0 && errno != ENOBUFS && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return fail("write");
+                return fail("write", errno);
             }
             const uint64_t now = mono_us();
             if (now >= deadline) return false;
@@ -124,16 +156,23 @@ public:
         return true;
     }
 
-    std::string last_error() const override { return error_; }
+    std::string last_error() const override {
+        if (what_ == nullptr) return {};
+        return errno_ != 0 ? std::string(what_) + ": " + std::strerror(errno_) : std::string(what_);
+    }
 
 private:
-    bool fail(const char* what) {
-        error_ = std::string(what) + ": " + std::strerror(errno);
+    // Keeps what failed. No text is built here: write() runs in the loop's RT thread.
+    bool fail(const char* what, int err) {
+        what_ = what;
+        errno_ = err;
         return false;
     }
 
     int fd_ = -1;
-    std::string error_;
+    const char* what_ = nullptr;
+    int errno_ = 0;
+    std::vector<struct can_filter> filters_;
 };
 
 }  // namespace

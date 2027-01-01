@@ -45,11 +45,27 @@ struct Shared {
     std::vector<CanFrame> sent;       // every frame, in order
     bool opened = false, closed = false;
     std::string device;
+    // The adapter takes no frame (its queue is full): write() fails and records nothing.
+    bool refuse_writes = false;
+    int refused = 0;
+    // The motors' answers are kept back until this is false again (a receive path that stalls).
+    bool hold_replies = false;
+    // Another program on the same bus: whenever the loop writes to this motor (0: never),
+    // that program's frame is on the bus too and is read like a motor's answer would be.
+    uint32_t other_program_after = 0;
+    CanFrame other_program_frame;
+    // The ids the loop said the motors answer under (MotorBus::expect_replies_from).
+    std::vector<uint16_t> reply_ids;
 };
 
 class FakeMotorBus : public MotorBus {
 public:
     explicit FakeMotorBus(std::shared_ptr<Shared> s) : s_(std::move(s)) {}
+
+    void expect_replies_from(const uint16_t* ids, size_t n) override {
+        std::lock_guard<std::mutex> g(s_->mu);
+        s_->reply_ids.assign(ids, ids + n);
+    }
 
     bool open(const std::string& device) override {
         std::lock_guard<std::mutex> g(s_->mu);
@@ -61,15 +77,22 @@ public:
 
     bool write(const uint8_t* frame30, size_t, int) override {
         std::lock_guard<std::mutex> g(s_->mu);
+        if (s_->refuse_writes) {
+            ++s_->refused;
+            return false;
+        }
         const CanFrame f = frame_to_can(frame30);
         s_->sent.push_back(f);
         handle(f);
+        const uint32_t to = f.id == 0x7FF ? f.data[0] : f.id;   // 0x7FF: a register or refresh frame
+        if (s_->other_program_after != 0 && to == s_->other_program_after) push(s_->other_program_frame);
         return true;
     }
 
     size_t read_all(uint8_t* buf, size_t max) override {
         std::lock_guard<std::mutex> g(s_->mu);
         size_t n = 0;
+        if (s_->hold_replies) return 0;
         while (!rx_.empty() && n + RX_PACKET_LEN <= max) {
             std::memcpy(buf + n, rx_.front().data(), RX_PACKET_LEN);
             rx_.pop_front();

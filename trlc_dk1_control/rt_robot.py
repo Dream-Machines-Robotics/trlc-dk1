@@ -7,6 +7,7 @@ control loop with optional PREEMPT_RT support and lock-free communication.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import re
@@ -36,6 +37,33 @@ DEFAULT_MOTORS = _DEFAULT_MOTORS = [
 ]
 
 
+# The version of what this file and the compiled loop (csrc/bindings.cpp) agree on: fields,
+# calls and what they mean. Raise both together whenever one side would misread the other.
+LOOP_API = 2
+
+
+def extension_loop_api() -> int | None:
+    """The version the compiled loop on this machine was built with. None: it is not built."""
+    try:
+        native = importlib.import_module("trlc_dk1_control._trlc_dk1_rt")
+    except ImportError:
+        return None
+    # A build from before the number existed is version 1.
+    return int(getattr(native, "LOOP_API", 1))
+
+
+def require_matching_extension() -> None:
+    """Refuse to drive motors with a compiled loop built from other code than this file."""
+    built = extension_loop_api()
+    if built is not None and built != LOOP_API:
+        raise RuntimeError(
+            f"The compiled motor loop on this machine does not match the code (it is version {built}, "
+            f"the code is version {LOOP_API}). No motor was switched on. "
+            "The workstation's automatic update rebuilds it. On the workstation itself: "
+            "`make rt-ext-ensure` in ledream, then start again."
+        )
+
+
 class DK1RobotRT:
     """
     Drop-in replacement for DK1Robot using the C++ RT control loop.
@@ -52,6 +80,7 @@ class DK1RobotRT:
                 "C++ RT extension not available. Install with: "
                 "pip install -e '.[rt]'"
             ) from e
+        require_matching_extension()
 
         self._config = config
         self._RtControlLoop = RtControlLoop
@@ -120,6 +149,11 @@ class DK1RobotRT:
             ("gripper_mode_on_stop", int(config.gripper_mode_on_stop), 0),
             ("gripper_mit_at_start", bool(config.gripper_mit_at_start), False),
             ("keep_on_after_failed_start", bool(config.keep_on_after_failed_start), False),
+            ("max_start_gap_ms", int(config.max_start_gap_ms), 0),
+            ("start_limit_slack", float(config.start_limit_slack), -1.0),
+            ("unanswered_frame_limit", int(config.unanswered_frame_limit), 0),
+            ("require_gravity_model", bool(config.require_gravity_model), False),
+            ("comm_loss_disable_retries", int(config.comm_loss_disable_retries), 0),
         ):
             if value != dk1:
                 self._set_capability(rt_cfg, name, value)

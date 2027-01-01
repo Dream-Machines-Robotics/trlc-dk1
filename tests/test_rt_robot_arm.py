@@ -1,17 +1,19 @@
 """What an arm can differ from a DK1 in reaches the loop as data (no hardware, no bus).
 
-A DK1 must not notice any of it: its config sets none of the new fields, so an RT extension
-built before them still connects. An arm that needs one of them on such a build is told to
-rebuild, before anything is sent.
+A DK1 must not notice any of it: its config sets none of the new fields. The compiled loop
+and this code name the version of what they agree on, and a loop of another version drives
+no arm: the start is refused with the command that rebuilds it, before anything is sent.
 """
 
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from trlc_dk1_control import rt_robot
 from trlc_dk1_control.config import DK1RobotConfig
-from trlc_dk1_control.rt_robot import DEFAULT_MOTORS, DK1RobotRT
+from trlc_dk1_control.rt_robot import DEFAULT_MOTORS, LOOP_API, DK1RobotRT
 
 # The fields of RtLoopConfig that describe an arm other than a DK1.
 ARM_FIELDS = (
@@ -24,6 +26,11 @@ ARM_FIELDS = (
     "gripper_mode_on_stop",
     "gripper_mit_at_start",
     "keep_on_after_failed_start",
+    "max_start_gap_ms",
+    "start_limit_slack",
+    "unanswered_frame_limit",
+    "require_gravity_model",
+    "comm_loss_disable_retries",
     "gravity_comp_joint_scale",
 )
 
@@ -64,7 +71,7 @@ class _Recording:
             raise AttributeError(name) from None
 
 
-def _fake_native(monkeypatch, cfg_class, has_arm_fields: bool):
+def _fake_native(monkeypatch, cfg_class, has_arm_fields: bool, loop_api: int | None = LOOP_API):
     class Cfg(cfg_class):
         pass
 
@@ -75,6 +82,8 @@ def _fake_native(monkeypatch, cfg_class, has_arm_fields: bool):
     fake = SimpleNamespace(
         RtControlLoop=object, RtLoopConfig=Cfg, MotorDescriptor=lambda: SimpleNamespace(), MotorType=types
     )
+    if loop_api is not None:  # None: a build from before the number existed
+        fake.LOOP_API = loop_api
     monkeypatch.setitem(__import__("sys").modules, "trlc_dk1_control._trlc_dk1_rt", fake)
 
 
@@ -90,9 +99,20 @@ def test_a_dk1_sets_none_of_the_arm_fields(monkeypatch):
 
 def test_a_described_arm_reaches_the_loop(monkeypatch):
     _fake_native(monkeypatch, _Recording, has_arm_fields=True)
-    robot = DK1RobotRT(_can_arm(gripper_mit_at_start=True, keep_on_after_failed_start=True))
+    robot = DK1RobotRT(
+        _can_arm(
+            gripper_mit_at_start=True,
+            keep_on_after_failed_start=True,
+            start_limit_slack=0.1,
+            unanswered_frame_limit=9,
+            require_gravity_model=True,
+            comm_loss_disable_retries=25,
+        )
+    )
     cfg = robot._rt_cfg.set
     assert cfg["keep_on_after_failed_start"] is True
+    assert cfg["start_limit_slack"] == 0.1 and cfg["unanswered_frame_limit"] == 9
+    assert cfg["require_gravity_model"] is True and cfg["comm_loss_disable_retries"] == 25
     assert cfg["serial_port"] == "can_follower_l" and cfg["transport"] == "socketcan"
     assert cfg["open_settle_ms"] == 0 and cfg["limit_buffer"] == 0.0
     assert cfg["write_joint_mode_on_start"] is False and cfg["gripper_home_at_start"] is False
@@ -109,6 +129,24 @@ def test_an_old_build_tells_an_arm_that_needs_more_to_rebuild(monkeypatch):
         DK1RobotRT(_can_arm())
 
 
+@pytest.mark.parametrize("built", [None, LOOP_API - 1, LOOP_API + 1])
+def test_a_build_of_another_version_drives_no_arm(monkeypatch, built):
+    """Older or newer than the code, for a DK1 as for any arm: refused before a loop exists."""
+    _fake_native(monkeypatch, _Recording, has_arm_fields=True, loop_api=built)
+    for config in (DK1RobotConfig(serial_port="/dev/null"), _can_arm()):
+        with pytest.raises(
+            RuntimeError, match="does not match the code.*No motor was switched on.*automatic update.*rt-ext-ensure"
+        ):
+            DK1RobotRT(config)
+
+
+def test_both_sides_name_the_same_version():
+    """The number in the C++ source is the one this file checks for."""
+    source = (Path(rt_robot.__file__).resolve().parent.parent / "csrc" / "bindings.cpp").read_text()
+    stated = re.findall(r'm\.attr\("LOOP_API"\) = (\d+);', source)
+    assert stated == [str(LOOP_API)]
+
+
 def test_seven_motors_or_none(monkeypatch):
     _fake_native(monkeypatch, _Recording, has_arm_fields=True)
     with pytest.raises(ValueError, match="7 motors"):
@@ -118,8 +156,8 @@ def test_seven_motors_or_none(monkeypatch):
 def test_the_real_extension_takes_every_field():
     """Against the compiled extension, where it is built: the names and types fit."""
     native = pytest.importorskip("trlc_dk1_control._trlc_dk1_rt")
-    if not hasattr(native.RtLoopConfig(), "transport"):
-        pytest.skip("the compiled RT extension is older than this source (make rt-ext-ensure)")
+    if rt_robot.extension_loop_api() != LOOP_API:
+        pytest.skip("the compiled RT extension is not of this source (make rt-ext-ensure)")
     cfg = DK1RobotRT(_can_arm(gripper_mit_at_start=True))._rt_cfg
     assert cfg.transport == "socketcan" and cfg.gripper_mode_on_stop == 1 and cfg.gripper_mit_at_start
     assert not cfg.gripper_home_at_start and not cfg.write_joint_mode_on_start
@@ -131,6 +169,10 @@ def test_the_real_extension_takes_every_field():
     assert dk1.transport == "serial" and dk1.gripper_home_at_start and dk1.write_joint_mode_on_start
     assert dk1.gripper_mode_on_stop == 0 and not dk1.clear_errors_on_start and dk1.open_settle_ms == 500
     assert not dk1.keep_on_after_failed_start and not dk1.gripper_mit_at_start
+    # No start check of the joints' ranges, no frame count, no second try of the switch-off
+    # frames, and a gravity model that does not load is a warning: as before.
+    assert dk1.start_limit_slack < 0 and dk1.unanswered_frame_limit == 0
+    assert not dk1.require_gravity_model and dk1.comm_loss_disable_retries == 0
 
 
 class _Loop:

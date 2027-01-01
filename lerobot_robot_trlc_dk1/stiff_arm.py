@@ -49,6 +49,7 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 from trlc_dk1_control.config import DM4310_T_MAX, DM4340_T_MAX, KD_MAX, KP_MAX
 
 from lerobot_robot_trlc_dk1 import strong_grip
@@ -274,7 +275,7 @@ def scaled_gains(f: float, kp: Sequence[float], kd: Sequence[float]) -> ScaledGa
 
 
 def log_scaled(who: str, g: ScaledGains, base_kp: Sequence[float]) -> None:
-    """The start-of-run lines for one follower (follower.py _connect_rt)."""
+    """The start-of-run lines for one follower (``run_gains``)."""
     logger.warning("%s: Stiff arm x%g: kp=%s kd=%s, grippers and safety limits unchanged",
                    who, g.factor, _fmt(g.kp), _fmt(tuple(round(k, 2) for k in g.kd)))
     if g.kp_capped:
@@ -285,3 +286,20 @@ def log_scaled(who: str, g: ScaledGains, base_kp: Sequence[float]) -> None:
         logger.warning("%s: Stiff arm: damping of joint(s) %s is at the motor's limit (kd %g), so they are "
                        "less damped than normal and can shake",
                        who, ", ".join(map(str, g.kd_capped)), KD_MAX)
+
+
+def run_gains(who: str, kp: Sequence[float], kd: Sequence[float],
+              environ: dict[str, str] | None = None) -> dict[str, np.ndarray]:
+    """What this run's stiffness multiplier hands the RT loop of one arm: ``arm_kp`` and
+    ``arm_kd``, scaled from the arm's own normal ``kp`` and ``kd``, with the start-of-run log
+    lines under the name ``who``. ``{}`` at 1 (off): nothing is passed.
+
+    For every arm on the RT loop, whatever its normal gains are: the DK1 follower
+    (follower.py _connect_rt) and a YAM's (ledream yam_ultra_follower/loop_arm.py)."""
+    f = factor(environ)
+    if f == 1.0:
+        return {}
+    scaled = scaled_gains(f, kp, kd)
+    log_scaled(who, scaled, kp)
+    return {"arm_kp": np.array(scaled.kp, dtype=np.float64),
+            "arm_kd": np.array(scaled.kd, dtype=np.float64)}

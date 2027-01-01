@@ -340,6 +340,37 @@ static void test_motor_that_does_not_switch_on_fails_the_start() {
     std::printf("  a motor that does not switch on fails the start: PASS\n");
 }
 
+// On a CAN interface every program's frames are read by all. A frame under a motor's own id
+// is one that somebody sent TO the motor, so it says nothing about the motor: a joint that
+// is silent stays missing, whatever another program sends it. A serial board hands on only
+// what the motors send, and there either id is taken, as a DK1's start always did.
+static void test_a_frame_sent_to_a_motor_is_not_its_answer_on_can() {
+    CanFrame to_motor_2;   // what motor 2 would answer (on, at position 0), but under id 2
+    to_motor_2.id = 2;
+    const uint8_t state[8] = {0x12, 0x80, 0x00, 0x7F, 0xF7, 0xFF, 30, 31};
+    std::memcpy(to_motor_2.data, state, 8);
+    for (const char* transport : {"socketcan", "serial"}) {
+        auto s = can_arm_motors();
+        locked(s, [&] {
+            s->motor[2].silent = true;
+            s->other_program_after = 2;
+            s->other_program_frame = to_motor_2;
+            return 0;
+        });
+        RtLoopConfig cfg = can_arm_config();
+        cfg.transport = transport;
+        cfg.min_motors_required = 6;
+        RtControlLoop loop(cfg, std::make_unique<FakeMotorBus>(s));
+        std::string what;
+        try { loop.start(); } catch (const std::runtime_error& e) { what = e.what(); }
+        if (loop.is_running()) loop.stop();
+        const bool missing = what.find("only 5/6 arm motors responded") != std::string::npos &&
+                             what.find("MISSING: joint_2") != std::string::npos;
+        assert(missing == (std::string(transport) == "socketcan"));
+    }
+    std::printf("  a frame sent to a motor is not its answer on CAN: PASS\n");
+}
+
 static void test_silent_gripper_fails_the_start() {
     auto s = can_arm_motors();
     locked(s, [&] { s->motor[7].silent = true; return 0; });
@@ -439,6 +470,7 @@ int main() {
     test_gripper_stops_found_by_the_caller_then_position_mode();
     test_wrapped_gripper_position_is_sent_in_the_motors_count();
     test_motor_that_does_not_switch_on_fails_the_start();
+    test_a_frame_sent_to_a_motor_is_not_its_answer_on_can();
     test_silent_gripper_fails_the_start();
     test_failed_start_can_leave_the_motors_on();
     test_gravity_torque_scales_per_joint();

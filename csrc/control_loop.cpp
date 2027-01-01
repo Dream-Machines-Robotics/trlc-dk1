@@ -47,18 +47,17 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, nullptr);
 }
 
-// Write a frame then wait for and read the response.
-static size_t send_and_recv(MotorBus& bus, const uint8_t* tx, size_t tx_len,
-                            uint8_t* rx_buf, size_t rx_max, int timeout_us = 2000) {
-    bus.write(tx, tx_len, SerialPort::kDefaultWriteTimeoutUs);
-    return bus.read_with_timeout(rx_buf, rx_max, timeout_us);
+// The whole turns to take off a motor's reading so that it lies within half a turn of
+// mid: the middle of the joint's range, so a joint whose range reaches past pi (or that
+// stands one count above pi) is read in the turn its range is in.
+static double whole_turns(double pos, double mid) {
+    constexpr double kTwoPi = 6.283185307179586;
+    return std::round((pos - mid) / kTwoPi) * kTwoPi;
 }
 
-// The whole turns to take off a motor's reading so that it lies within (-pi, pi].
-static double whole_turns(double pos) {
-    constexpr double kTwoPi = 6.283185307179586;
-    return std::round(pos / kTwoPi) * kTwoPi;
-}
+// The frames of one cycle: a command to each of the seven motors. A cycle that also writes
+// the gripper's control mode sends one more.
+constexpr int kCycleFrames = 7;
 
 RtControlLoop::RtControlLoop(const RtLoopConfig& cfg) : RtControlLoop(cfg, nullptr) {}
 
@@ -80,6 +79,20 @@ const char* RtControlLoop::cycle_tag(uint64_t loop_count) {
     return tag_buf_;
 }
 
+// Write a frame then wait for and read the response.
+size_t RtControlLoop::exchange(const uint8_t* tx, uint8_t* rx_buf, size_t rx_max, int timeout_us,
+                               bool switch_off) {
+    const int limit = cfg_.unanswered_frame_limit;
+    // Nothing answers on this bus: not one more frame into its adapter. The last frame of
+    // the limit is kept for switching the motors off after a failed start: when only one
+    // motor is silent, the first of the others answers it and the rest follow.
+    if (limit > 0 && unanswered_ >= (switch_off ? limit : limit - 1)) return 0;
+    bus_->write(tx, 30, SerialPort::kDefaultWriteTimeoutUs);
+    const size_t n = bus_->read_with_timeout(rx_buf, rx_max, timeout_us);
+    if (limit > 0) unanswered_ = n > 0 ? 0 : unanswered_ + 1;
+    return n;
+}
+
 bool RtControlLoop::send_frame(const uint8_t* frame, bool& cycle_tx_failed) {
     ++health_rt_.total_tx_frames;
     if (cycle_tx_failed) {
@@ -92,6 +105,19 @@ bool RtControlLoop::send_frame(const uint8_t* frame, bool& cycle_tx_failed) {
         ++health_rt_.total_write_errors;
         cycle_tx_failed = true;
         return false;
+    }
+    if (cfg_.unanswered_frame_limit > 0) {
+        // Which motor it went to, so that its answer tells how many frames are younger.
+        ++unanswered_;
+        const CanFrame f = frame_to_can(frame);
+        const uint32_t to = f.id == 0x7FF ? f.data[0] : (f.id & 0xFF);
+        for (size_t i = 0; i < 7 && i < cfg_.motors.size(); ++i) {
+            if (cfg_.motors[i].slave_id == to) {
+                frames_since_[i] = 0;
+            } else if (frames_since_[i] < 1000000) {
+                ++frames_since_[i];
+            }
+        }
     }
     return true;
 }
@@ -136,7 +162,31 @@ void RtControlLoop::start() {
         throw std::invalid_argument("open_settle_ms must not be negative, got: " +
                                     std::to_string(cfg_.open_settle_ms));
     }
+    const bool serial = cfg_.transport.empty() || cfg_.transport == "serial";
+    if (cfg_.gripper_home_at_start && (!serial || cfg_.max_start_gap_ms > 0)) {
+        // The homing stores a new zero in the gripper motor and takes seconds.
+        throw std::invalid_argument(
+            "gripper_home_at_start is only for an arm on a serial board whose motors have no "
+            "CAN timeout (max_start_gap_ms 0): it stores a new zero in the gripper motor. "
+            "Got transport " + cfg_.transport + ", max_start_gap_ms " +
+            std::to_string(cfg_.max_start_gap_ms));
+    }
+    if (cfg_.unanswered_frame_limit != 0 && cfg_.unanswered_frame_limit < kCycleFrames + 2) {
+        throw std::invalid_argument("unanswered_frame_limit must be 0 (no limit) or at least " +
+                                    std::to_string(kCycleFrames + 2) + ", got: " +
+                                    std::to_string(cfg_.unanswered_frame_limit));
+    }
+    if (cfg_.comm_loss_disable_retries < 0) {
+        throw std::invalid_argument("comm_loss_disable_retries must not be negative, got: " +
+                                    std::to_string(cfg_.comm_loss_disable_retries));
+    }
     if (!bus_) bus_ = make_motor_bus(cfg_.transport);
+    reply_by_slave_id_ = serial;
+    {
+        std::vector<uint16_t> reply_ids;
+        for (const auto& m : cfg_.motors) reply_ids.push_back(m.master_id);
+        bus_->expect_replies_from(reply_ids.data(), reply_ids.size());
+    }
 
     if (cfg_.telemetry) {
         if (cfg_.telemetry_ring_size < 64 || cfg_.telemetry_ring_size > 65536) {
@@ -162,18 +212,33 @@ void RtControlLoop::start() {
     }
 
     pos_offset_ = {};
+    unanswered_ = 0;
+    frames_since_ = {};
+    bus_silent_ = false;
     gripper_mode_acked_.store(-1, std::memory_order_release);
     gripper_mode_written_.store(0, std::memory_order_release);
     gripper_closed_pos_.store(cfg_.gripper_closed_pos, std::memory_order_release);
 
-    sleep_ms(cfg_.open_settle_ms);
-    configure_motors();
-
+    // Everything that can take long comes before the first motor is switched on: from
+    // then on a motor with a CAN timeout waits for its first command (max_start_gap_ms).
     if (!cfg_.model_path.empty()) {
         if (!grav_comp_.load(cfg_.model_path, 6)) {
+            if (cfg_.require_gravity_model) {
+                // Without its gravity torques this arm sags under its own weight.
+                bus_->close_bounded(500);
+                throw std::runtime_error(
+                    "Motor initialization failed: the arm's gravity model could not be loaded (" +
+                    cfg_.model_path + "). No motor was switched on.");
+            }
             std::fprintf(stderr, "%sWarning: gravity compensation disabled (failed to load model)\n", arm_prefix_.c_str());
         }
     }
+    if (cfg_.rt_use_mlockall) lock_memory_early();
+    first_on_ns_ = 0;
+    loop_ready_ns_.store(0, std::memory_order_release);
+
+    sleep_ms(cfg_.open_settle_ms);
+    configure_motors();
 
     if (cfg_.gripper_home_at_start) {
         calibrate_gripper();
@@ -206,9 +271,60 @@ void RtControlLoop::start() {
                      state_buf_.pos[static_cast<size_t>(i)]);
     }
 
+    const bool timed = cfg_.max_start_gap_ms > 0 && first_on_ns_ != 0;
+    if (timed) {
+        const double gap_ms = static_cast<double>(now_ns() - first_on_ns_) / 1e6;
+        if (gap_ms > cfg_.max_start_gap_ms) refuse_late_start(gap_ms, true);
+    }
+
     thread_exited_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     thread_ = std::thread(&RtControlLoop::rt_thread_func, this);
+
+    if (timed) {
+        // The thread's way to its first commands counts too (its warm-up cycles only read
+        // the motors). It is short, so wait for it.
+        const uint64_t deadline = now_ns() + 1000000000ULL;
+        while (loop_ready_ns_.load(std::memory_order_acquire) == 0 && now_ns() < deadline) sleep_ms(1);
+        const double gap_ms = start_gap_ms();
+        if (gap_ms < 0) {   // the thread never got to its commands
+            stop();
+            refuse_late_start(1000.0 + static_cast<double>(cfg_.max_start_gap_ms), false);
+        }
+        if (gap_ms > cfg_.max_start_gap_ms) {
+            // The thread saw it too and ended without a command.
+            const uint64_t until = now_ns() + 500000000ULL;
+            while (!thread_exited_.load(std::memory_order_acquire) && now_ns() < until) sleep_ms(1);
+            if (!thread_exited_.load(std::memory_order_acquire)) {
+                stop();
+                refuse_late_start(gap_ms, false);
+            }
+            running_.store(false, std::memory_order_release);
+            thread_.join();
+            refuse_late_start(gap_ms, true);
+        }
+        std::fprintf(stderr, "%sFirst command %.0f ms after the first motor was switched on (limit %d ms)\n",
+                     arm_prefix_.c_str(), gap_ms, cfg_.max_start_gap_ms);
+    }
+}
+
+// The motors may have switched themselves off already: nothing is driven, the caller starts
+// again. Motors are left as after any failed start (bus_open: stop() has not run yet).
+void RtControlLoop::refuse_late_start(double gap_ms, bool bus_open) {
+    if (bus_open && !cfg_.keep_on_after_failed_start) {
+        uint8_t frame[30];
+        uint8_t rx_buf[256];
+        for (const auto& m : cfg_.motors) {
+            build_disable_frame(frame, m.slave_id);
+            exchange(frame, rx_buf, sizeof(rx_buf), 50000, true);
+        }
+    }
+    char text[256];
+    std::snprintf(text, sizeof(text),
+                  "Motor initialization failed: the start took %.0f ms from switching the motors on, "
+                  "longer than the %d ms they wait for a first command. Nothing was driven. Start again.",
+                  gap_ms, cfg_.max_start_gap_ms);
+    throw std::runtime_error(text);
 }
 
 bool RtControlLoop::stop(int timeout_ms) {
@@ -238,6 +354,12 @@ bool RtControlLoop::stop(int timeout_ms) {
     uint8_t frame[30];
     uint8_t rx_buf[256];
 
+    // With a frame limit: the answers to the loop's last frames may still be on their way.
+    // What comes in the next moment tells that the motors are still there.
+    const int limit = cfg_.unanswered_frame_limit;
+    if (limit > 0 && !bus_silent_ && bus_->read_with_timeout(rx_buf, sizeof(rx_buf), 5000) > 0) {
+        unanswered_ = 0;
+    }
     // Drain any pending data from the serial buffer
     while (bus_->read_all(rx_buf, sizeof(rx_buf)) > 0) {}
 
@@ -245,13 +367,21 @@ bool RtControlLoop::stop(int timeout_ms) {
     // one it is expected in (cfg_.gripper_mode_on_stop), switched off first: what
     // drives the arm next finds the motor as this loop found it. Written to the
     // motor's memory only.
+    // The loop heard nothing at its end: more frames would only jam the adapter.
+    bool silent = limit > 0 && bus_silent_;
+    if (silent) {
+        std::fprintf(stderr, "%sThe motors did not answer at the end: nothing more is sent to them\n",
+                     arm_prefix_.c_str());
+    }
     const int mode_now = gripper_mode_written_.load(std::memory_order_acquire);
-    if (cfg_.gripper_mode_on_stop > 0 && mode_now != 0 && mode_now != cfg_.gripper_mode_on_stop &&
-        cfg_.motors.size() >= 7) {
+    if (!silent && cfg_.gripper_mode_on_stop > 0 && mode_now != 0 &&
+        mode_now != cfg_.gripper_mode_on_stop && cfg_.motors.size() >= 7) {
         const auto& gm = cfg_.motors[6];
         const uint8_t mode = static_cast<uint8_t>(cfg_.gripper_mode_on_stop);
         build_disable_frame(frame, gm.slave_id);
-        const bool back = bus_->write(frame, 30, 5000) && write_gripper_mode(mode);
+        bool back = (limit <= 0 || unanswered_ < limit - 1) && bus_->write(frame, 30, 5000);
+        if (back && limit > 0) ++unanswered_;
+        back = back && write_gripper_mode(mode);
         std::fprintf(stderr, "%sGripper motor switched off, control mode %d %s\n", arm_prefix_.c_str(),
                      static_cast<int>(mode),
                      back ? "restored" : "NOT confirmed - the motor did not acknowledge it");
@@ -265,15 +395,25 @@ bool RtControlLoop::stop(int timeout_ms) {
     // pose, so an abort mid-session leaves the motors energised and holding.
     const bool release = disable_torque_on_disconnect_.load(std::memory_order_relaxed);
     bool released = false;
-    if (release) {
+    if (release && !silent) {
         // Short per-frame deadline: through a wedged adapter the frames cannot
         // arrive anyway, and waiting would only delay the teardown.
         released = true;
         for (const auto& m : cfg_.motors) {
             build_disable_frame(frame, m.slave_id);
+            if (limit > 0 && unanswered_ >= limit) {
+                // Nothing answered the frames before: no more into this adapter.
+                silent = true;
+                released = false;
+                break;
+            }
             if (!bus_->write(frame, 30, 5000)) {
                 released = false;
                 break;
+            }
+            // With a limit each frame's answer is read, so a motor that answers makes room.
+            if (limit > 0) {
+                unanswered_ = bus_->read_with_timeout(rx_buf, sizeof(rx_buf), 2000) > 0 ? 0 : unanswered_ + 1;
             }
         }
         // Brief pause for the last frame to be transmitted over USB
@@ -283,7 +423,11 @@ bool RtControlLoop::stop(int timeout_ms) {
     const bool closed = bus_->close_bounded(500);
     std::fprintf(stderr, "%sRtControlLoop stopped (motors %s)%s\n", arm_prefix_.c_str(),
                  released ? "released"
-                          : release ? "NOT released - the port refused the disable frames"
+                          : release ? (silent ? "NOT released - they did not answer"
+                                              : "NOT released - the port refused the disable frames")
+                          // Motors with a CAN timeout do not hold: they switch themselves off.
+                          : cfg_.max_start_gap_ms > 0 ? "left on, they switch themselves off "
+                                                        "once no command comes"
                                     : "left energised, holding position",
                  closed ? "" : " - serial port close timed out (adapter not draining)");
     return true;
@@ -489,10 +633,24 @@ void RtControlLoop::configure_motors() {
     uint8_t frame[30];
     uint8_t rx_buf[256];
 
+    // With a frame limit one frame goes out first and gets time to be answered, as in the
+    // arm check (motor_registers.py): on a bus where nothing answers, every frame stays in
+    // the adapter.
+    bool first_frame = cfg_.unanswered_frame_limit > 0;
     for (const auto& m : cfg_.motors) {
         for (int attempt = 0; attempt < 3; ++attempt) {
             build_refresh_frame(frame, m.slave_id);
-            send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+            const size_t n = exchange(frame, rx_buf, sizeof(rx_buf), first_frame ? 100000 : 10000);
+            if (first_frame && n == 0) {
+                // No power on the arm or no cable: the start ends here, before any motor is
+                // switched on.
+                throw std::runtime_error(
+                    "Motor initialization failed: " + m.name + " did not answer the first frame on " +
+                    cfg_.serial_port + ", so nothing more was sent. No motor was switched on. Check "
+                    "that the arm has power, that its emergency stop is released and that its CAN "
+                    "cable is connected.");
+            }
+            first_frame = false;
         }
         std::fprintf(stderr, "%s%s (slave=%d master=0x%02X) connected\n", arm_prefix_.c_str(),
                      m.name.c_str(), m.slave_id, m.master_id);
@@ -504,14 +662,15 @@ void RtControlLoop::configure_motors() {
     auto switch_on = [&](const MotorDescriptor& m, bool clear_fault = false) {
         if (clear_fault) {
             build_clear_error_frame(frame, m.slave_id);
-            send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+            exchange(frame, rx_buf, sizeof(rx_buf), 10000);
         }
         if (cfg_.write_joint_mode_on_start) {
             build_switch_mode_frame(frame, m.slave_id, 1);
-            send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+            exchange(frame, rx_buf, sizeof(rx_buf), 100000);
         }
         build_enable_frame(frame, m.slave_id);
-        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+        if (cfg_.max_start_gap_ms > 0 && first_on_ns_ == 0) first_on_ns_ = now_ns();
+        exchange(frame, rx_buf, sizeof(rx_buf), 100000);
     };
     for (size_t i = 0; i < 6; ++i) switch_on(cfg_.motors[i]);
 
@@ -543,7 +702,7 @@ void RtControlLoop::configure_motors() {
                 std::fprintf(stderr, "%s  [init round %d] motor %zu (%s) stuck in param mode — "
                              "disable/re-enable\n", arm_prefix_.c_str(), round, i, m.name.c_str());
                 build_disable_frame(frame, m.slave_id);
-                send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+                exchange(frame, rx_buf, sizeof(rx_buf), 50000);
                 sleep_ms(50);
                 switch_on(m);
                 switch_on_again[i] = false;
@@ -565,7 +724,7 @@ void RtControlLoop::configure_motors() {
             }
 
             build_refresh_frame(frame, m.slave_id);
-            size_t n = send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+            size_t n = exchange(frame, rx_buf, sizeof(rx_buf), 10000);
             std::fprintf(stderr, "%s  [init round %d] refresh motor %zu (%s): rx %zu bytes\n", arm_prefix_.c_str(),
                          round, i, m.name.c_str(), n);
             if (n > 0) {
@@ -587,7 +746,7 @@ void RtControlLoop::configure_motors() {
                 for (size_t i = 0; i < 6; ++i) {
                     if (got_initial[i]) continue;
                     const auto& m = cfg_.motors[i];
-                    if (can_id == m.slave_id || can_id == m.master_id ||
+                    if ((reply_by_slave_id_ && can_id == m.slave_id) || can_id == m.master_id ||
                         (can_id == 0 && decode_response_id(pkt.data()) == (m.master_id & 0x0F))) {
                         ++param_resp_count[i];
                         break;
@@ -599,7 +758,7 @@ void RtControlLoop::configure_motors() {
             for (size_t i = 0; i < 6; ++i) {
                 if (got_initial[i]) continue;
                 const auto& m = cfg_.motors[i];
-                bool match = (can_id == m.slave_id) ||
+                bool match = (reply_by_slave_id_ && can_id == m.slave_id) ||
                              (can_id == m.master_id) ||
                              (can_id == 0 && decode_response_id(pkt.data()) == (m.master_id & 0x0F));
                 if (match) {
@@ -612,7 +771,10 @@ void RtControlLoop::configure_motors() {
                     }
                     not_on_code[i] = 0;
                     auto st = decode_motor_state(pkt.data(), limits(i));
-                    if (cfg_.wrap_start_position) pos_offset_[i] = whole_turns(st.q);
+                    if (cfg_.wrap_start_position) {
+                        const double mid = 0.5 * (cfg_.joint_pos_limits[2 * i] + cfg_.joint_pos_limits[2 * i + 1]);
+                        pos_offset_[i] = whole_turns(st.q, mid);
+                    }
                     state_buf_.pos[i] = static_cast<double>(st.q) - pos_offset_[i];
                     state_buf_.vel[i] = st.dq;
                     state_buf_.torque[i] = st.tau;
@@ -630,7 +792,7 @@ void RtControlLoop::configure_motors() {
         // Disable motors we already enabled before throwing
         for (size_t i = 0; i < 6 && !cfg_.keep_on_after_failed_start; ++i) {
             build_disable_frame(frame, cfg_.motors[i].slave_id);
-            send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+            exchange(frame, rx_buf, sizeof(rx_buf), 50000, true);
         }
 
         char hex_buf[16];
@@ -666,6 +828,29 @@ void RtControlLoop::configure_motors() {
         std::fprintf(stderr, "%sAll 6 arm motors initial state read successfully\n", arm_prefix_.c_str());
     }
 
+    // A joint that stands outside its range: the loop would pull it to its limit. Refused
+    // here, before the loop thread exists, so nothing is driven.
+    if (cfg_.start_limit_slack >= 0.0) {
+        for (size_t i = 0; i < 6; ++i) {
+            if (!got_initial[i]) continue;
+            const double lo = cfg_.joint_pos_limits[2 * i];
+            const double hi = cfg_.joint_pos_limits[2 * i + 1];
+            const double q = state_buf_.pos[i];
+            if (q >= lo - cfg_.start_limit_slack && q <= hi + cfg_.start_limit_slack) continue;
+            for (size_t k = 0; k < 6 && !cfg_.keep_on_after_failed_start; ++k) {
+                build_disable_frame(frame, cfg_.motors[k].slave_id);
+                exchange(frame, rx_buf, sizeof(rx_buf), 50000, true);
+            }
+            char text[320];
+            std::snprintf(text, sizeof(text),
+                          "Motor initialization failed: %s stands at %+.2f rad, outside its range "
+                          "(%+.2f to %+.2f rad). Nothing was driven. Support the arm, move the joint "
+                          "into its range by hand, then start again.",
+                          cfg_.motors[i].name.c_str(), q, lo, hi);
+            throw std::runtime_error(text);
+        }
+    }
+
     parser_.clear();
 }
 
@@ -678,10 +863,10 @@ void RtControlLoop::calibrate_gripper() {
     const MotorLimits lim = limits(6);
 
     build_switch_mode_frame(frame, gm.slave_id, 3);  // VEL
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 100000);
 
     build_enable_frame(frame, gm.slave_id);
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 100000);
 
     std::fprintf(stderr, "%sGripper calibrating (opening until torque spike)...\n", arm_prefix_.c_str());
     std::vector<std::array<uint8_t, RX_PACKET_LEN>> packets;
@@ -695,12 +880,12 @@ void RtControlLoop::calibrate_gripper() {
 
     // Send VEL command ONCE to start the gripper moving (open direction)
     build_vel_frame(frame, gm.slave_id, CAL_VELOCITY);
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 5000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 5000);
 
     // Poll with refresh frames to read torque (like Python version)
     while (cal_iterations < MAX_CAL_ITERATIONS && now_ns() < cal_deadline_ns) {
         build_refresh_frame(frame, gm.slave_id);
-        size_t n = send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+        size_t n = exchange(frame, rx_buf, sizeof(rx_buf), 10000);
 
         if (n > 0) {
             parser_.feed(rx_buf, n);
@@ -717,11 +902,11 @@ void RtControlLoop::calibrate_gripper() {
                     }
                     if (st.tau > TORQUE_THRESHOLD) {
                         build_vel_frame(frame, gm.slave_id, 0.0f);
-                        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+                        exchange(frame, rx_buf, sizeof(rx_buf), 50000);
                         build_disable_frame(frame, gm.slave_id);
-                        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+                        exchange(frame, rx_buf, sizeof(rx_buf), 100000);
                         build_set_zero_frame(frame, gm.slave_id);
-                        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 200000);
+                        exchange(frame, rx_buf, sizeof(rx_buf), 200000);
                         sleep_ms(200);
 
                         // Back off slightly from the hard stop so the open
@@ -731,7 +916,7 @@ void RtControlLoop::calibrate_gripper() {
                         gripper_open_pos_ = cfg_.gripper_open_pos;
 
                         build_enable_frame(frame, gm.slave_id);
-                        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+                        exchange(frame, rx_buf, sizeof(rx_buf), 100000);
                         goto calibration_done;
                     }
                 }
@@ -742,9 +927,9 @@ void RtControlLoop::calibrate_gripper() {
 
     // Timeout — stop gripper and throw
     build_vel_frame(frame, gm.slave_id, 0.0f);
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 50000);
     build_disable_frame(frame, gm.slave_id);
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 100000);
     {
         std::string msg = "Gripper calibration timed out after " +
             std::to_string(cfg_.gripper_cal_timeout_s) + "s (" +
@@ -763,11 +948,11 @@ calibration_done:
     parser_.clear();
 
     build_switch_mode_frame(frame, gm.slave_id, 4);  // Torque_Pos
-    send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+    exchange(frame, rx_buf, sizeof(rx_buf), 100000);
 
     // Read back actual position after set_zero + enable (like Python version)
     build_refresh_frame(frame, gm.slave_id);
-    size_t n = send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+    size_t n = exchange(frame, rx_buf, sizeof(rx_buf), 10000);
     if (n > 0) {
         std::vector<std::array<uint8_t, RX_PACKET_LEN>> pkts;
         parser_.feed(rx_buf, n);
@@ -800,10 +985,13 @@ bool RtControlLoop::write_gripper_mode(uint8_t mode) {
     uint8_t rx_buf[256];
     gripper_mode_acked_.store(-1, std::memory_order_release);
     bool sent = true;
+    const int limit = cfg_.unanswered_frame_limit;
     for (int attempt = 0; attempt < 3 && sent && gripper_mode_acked_.load() != mode; ++attempt) {
+        if (limit > 0 && unanswered_ >= limit - 1) break;   // as exchange()
         build_switch_mode_frame(frame, gm.slave_id, mode);
         sent = bus_->write(frame, 30, 5000);
         const size_t n = sent ? bus_->read_with_timeout(rx_buf, sizeof(rx_buf), 20000) : 0;
+        if (limit > 0 && sent) unanswered_ = n > 0 ? 0 : unanswered_ + 1;
         std::vector<std::array<uint8_t, RX_PACKET_LEN>> pkts;
         parser_.clear();
         parser_.feed(rx_buf, n);
@@ -835,12 +1023,12 @@ void RtControlLoop::read_gripper_start_state() {
         // Off first: a motor that is still on in another mode would take the first MIT
         // frame for nothing and go on with its old command.
         build_disable_frame(frame, gm.slave_id);
-        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+        exchange(frame, rx_buf, sizeof(rx_buf), 10000);
         if (!write_gripper_mode(1)) {
             for (const auto& m : cfg_.motors) {
                 if (cfg_.keep_on_after_failed_start) break;
                 build_disable_frame(frame, m.slave_id);
-                send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+                exchange(frame, rx_buf, sizeof(rx_buf), 50000, true);
             }
             throw std::runtime_error(
                 "Motor initialization failed: the gripper motor (" + gm.name +
@@ -854,29 +1042,30 @@ void RtControlLoop::read_gripper_start_state() {
         // From the second round on the motor answered without being on, or not at all.
         if (cfg_.clear_errors_on_start && round > 0) {
             build_clear_error_frame(frame, gm.slave_id);
-            send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+            exchange(frame, rx_buf, sizeof(rx_buf), 10000);
         }
         build_enable_frame(frame, gm.slave_id);
-        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 100000);
+        exchange(frame, rx_buf, sizeof(rx_buf), 100000);
         while (bus_->read_all(rx_buf, sizeof(rx_buf)) > 0) {}
         parser_.clear();
 
         build_refresh_frame(frame, gm.slave_id);
-        const size_t n = send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 10000);
+        const size_t n = exchange(frame, rx_buf, sizeof(rx_buf), 10000);
         std::vector<std::array<uint8_t, RX_PACKET_LEN>> pkts;
         parser_.feed(rx_buf, n);
         parser_.extract(pkts);
         for (const auto& pkt : pkts) {
             const uint32_t can_id = decode_can_id(pkt.data());
             if (decode_cmd(pkt.data()) != 0x11 || is_param_response(pkt.data())) continue;
-            const bool match = (can_id == gm.slave_id) || (can_id == gm.master_id) ||
+            const bool match = (reply_by_slave_id_ && can_id == gm.slave_id) || (can_id == gm.master_id) ||
                                (can_id == 0 && decode_response_id(pkt.data()) == (gm.master_id & 0x0F));
             if (!match) continue;
             answered = true;
             code = decode_motor_status(pkt.data()).err;
             if (code != 1) continue;
             const auto st = decode_motor_state(pkt.data(), lim);
-            if (cfg_.wrap_start_position) pos_offset_[6] = whole_turns(st.q);
+            // The gripper has no range here yet (set_gripper_range): counted from zero.
+            if (cfg_.wrap_start_position) pos_offset_[6] = whole_turns(st.q, 0.0);
             state_buf_.pos[6] = static_cast<double>(st.q) - pos_offset_[6];
             state_buf_.vel[6] = st.dq;
             state_buf_.torque[6] = st.tau;
@@ -891,7 +1080,7 @@ void RtControlLoop::read_gripper_start_state() {
     for (const auto& m : cfg_.motors) {
         if (cfg_.keep_on_after_failed_start) break;
         build_disable_frame(frame, m.slave_id);
-        send_and_recv(*bus_, frame, 30, rx_buf, sizeof(rx_buf), 50000);
+        exchange(frame, rx_buf, sizeof(rx_buf), 50000, true);
     }
     char code_buf[16];
     std::snprintf(code_buf, sizeof(code_buf), "0x%X", static_cast<unsigned>(code));
@@ -986,6 +1175,15 @@ void RtControlLoop::rt_thread_func() {
 
     // Comm loss state machine
     bool comm_error_disable_sent = false;
+    int comm_error_disable_tries = 0;
+    // The position last sent to each joint. A target never moves further from it in one
+    // cycle than the slew limit, also where the range clamp would move it (a start or an
+    // error reset with a joint outside its range): the joint then goes to its limit at the
+    // slew rate, not in one cycle.
+    std::array<double, 6> q_sent_prev = {};
+    for (size_t i = 0; i < 6; ++i) q_sent_prev[i] = cur_pos[i];
+    // cfg_.unanswered_frame_limit: 0 = frames are not counted.
+    const int frame_budget = cfg_.unanswered_frame_limit;
     // TX watchdog: set when a frame write fails in the current cycle.
     bool cycle_tx_failed = false;
 
@@ -1026,6 +1224,7 @@ void RtControlLoop::rt_thread_func() {
             health_rt_.comm_loss = true;
             health_rt_.tx_stalled = true;
             comm_error_disable_sent = false;
+            comm_error_disable_tries = 0;
             std::fprintf(stderr, "%s COMM ERROR: tx stalled - the adapter took no frame for %d "
                          "consecutive cycles, entering comm loss state (action=%s)\n",
                          cycle_tag(loop_count), health_rt_.consecutive_tx_fail_cycles,
@@ -1067,6 +1266,7 @@ void RtControlLoop::rt_thread_func() {
         }
 
         uint8_t motor_responded = 0;  // bitmask, bit i = motor i responded this cycle
+        bool gripper_acked = false;   // the gripper motor acknowledged a control mode write
 
         for (const auto& pkt : packets) {
             uint32_t can_id = decode_can_id(pkt.data());
@@ -1081,6 +1281,7 @@ void RtControlLoop::rt_thread_func() {
                 if (ack.rid == 10 && cfg_.motors.size() >= 7 &&
                     ack.slave_id == (cfg_.motors[6].slave_id & 0xFF)) {
                     gripper_mode_acked_.store(static_cast<int>(ack.value), std::memory_order_release);
+                    gripper_acked = true;
                 }
                 continue;
             }
@@ -1088,7 +1289,7 @@ void RtControlLoop::rt_thread_func() {
             bool matched = false;
             for (size_t i = 0; i < cfg_.motors.size(); ++i) {
                 const auto& m = cfg_.motors[i];
-                bool match = (can_id == m.slave_id) ||
+                bool match = (reply_by_slave_id_ && can_id == m.slave_id) ||
                              (can_id == m.master_id) ||
                              (can_id == 0 && decode_response_id(pkt.data()) == (m.master_id & 0x0F));
                 if (match) {
@@ -1130,12 +1331,34 @@ void RtControlLoop::rt_thread_func() {
             health_rt_.motor_state_code[i] = cur_err[i];
         }
 
+        // A bus that answers nothing (cfg_.unanswered_frame_limit). A motor's answer means
+        // that only the frames sent after the last one to it can still be without a reply.
+        // Without room for a whole cycle's frames the cycle sends one frame to listen for a
+        // motor, and with no room at all nothing. The watchdog below goes on counting empty
+        // cycles either way.
+        bool tx_cycle = true, tx_probe = false;
+        if (frame_budget > 0) {
+            for (size_t i = 0; i < 7; ++i) {
+                if ((motor_responded & (1u << i)) || (i == 6 && gripper_acked)) {
+                    unanswered_ = std::min(unanswered_, frames_since_[i]);
+                }
+            }
+            tx_cycle = unanswered_ + kCycleFrames <= frame_budget;
+            tx_probe = !tx_cycle && unanswered_ < frame_budget;
+        }
+        auto listen = [&]() {
+            if (!tx_probe) return;
+            build_refresh_frame(tx_frame, cfg_.motors[0].slave_id);
+            send_frame(tx_frame, cycle_tx_failed);
+        };
+
         // Comm error state machine (only active after warmup)
         if (loop_count > WARMUP_CYCLES) {
             if (!health_rt_.comm_loss) {
                 if (health_rt_.consecutive_empty_cycles >= cfg_.max_consecutive_empty_cycles) {
                     health_rt_.comm_loss = true;
                     comm_error_disable_sent = false;
+                    comm_error_disable_tries = 0;
                     std::fprintf(stderr, "%s COMM ERROR: %d consecutive empty cycles, "
                                  "entering comm loss state (action=%s)\n", cycle_tag(loop_count),
                                  health_rt_.consecutive_empty_cycles,
@@ -1181,11 +1404,12 @@ void RtControlLoop::rt_thread_func() {
         // During warmup, send refresh frames only (no MIT commands).
         // This populates cur_pos from actual motor feedback before we start controlling.
         if (loop_count <= WARMUP_CYCLES) {
-            for (size_t i = 0; i < cfg_.motors.size(); ++i) {
+            for (size_t i = 0; tx_cycle && i < cfg_.motors.size(); ++i) {
                 const auto& m = cfg_.motors[i];
                 build_refresh_frame(tx_frame, m.slave_id);
                 send_frame(tx_frame, cycle_tx_failed);
             }
+            if (!tx_cycle) listen();
             if (debug) {
                 std::fprintf(stderr, "%s  [warmup %llu/%d] sent refresh frames, cur_pos=[", arm_prefix_.c_str(),
                              (unsigned long long)loop_count, WARMUP_CYCLES);
@@ -1207,6 +1431,7 @@ void RtControlLoop::rt_thread_func() {
                 for (int i = 0; i < 6; ++i) {
                     slew_target_[static_cast<size_t>(i)] = cur_pos[static_cast<size_t>(i)];
                     slew_step_prev_[static_cast<size_t>(i)] = 0.0;
+                    q_sent_prev[static_cast<size_t>(i)] = cur_pos[static_cast<size_t>(i)];
                 }
 
                 // Reset comm counters so warmup's empty cycles don't trigger comm loss
@@ -1225,6 +1450,14 @@ void RtControlLoop::rt_thread_func() {
             continue;
         }
 
+        // The first cycle that sends commands ends the start's gap (max_start_gap_ms). Too
+        // late: the thread ends here without a command, and start() refuses.
+        if (cfg_.max_start_gap_ms > 0 && loop_ready_ns_.load(std::memory_order_relaxed) == 0) {
+            const uint64_t t = now_ns();
+            loop_ready_ns_.store(t, std::memory_order_release);
+            if (t - first_on_ns_ > static_cast<uint64_t>(cfg_.max_start_gap_ms) * 1000000ULL) break;
+        }
+
         // 4. Handle error reset request (from Python thread)
         if (error_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
             safety_state_.damping_mode = false;
@@ -1235,10 +1468,12 @@ void RtControlLoop::rt_thread_func() {
             health_rt_.tx_stalled = false;
             health_rt_.consecutive_tx_fail_cycles = 0;
             comm_error_disable_sent = false;
+            comm_error_disable_tries = 0;
             // Snap slew target to current position to prevent jump after reset
             for (int i = 0; i < 6; ++i) {
                 slew_target_[static_cast<size_t>(i)] = cur_pos[static_cast<size_t>(i)];
                 slew_step_prev_[static_cast<size_t>(i)] = 0.0;
+                q_sent_prev[static_cast<size_t>(i)] = cur_pos[static_cast<size_t>(i)];
             }
             error_reset_ack_.fetch_add(1, std::memory_order_release);
             std::fprintf(stderr, "%s Error reset acknowledged\n", cycle_tag(loop_count));
@@ -1326,6 +1561,22 @@ void RtControlLoop::rt_thread_func() {
                      cfg_.overcurrent_threshold, cfg_.overspeed_threshold,
                      6, safety_state_);
 
+        // The range clamp must not make a step: a target further from the last one than the
+        // slew limit goes there at the slew rate. Within the range consecutive targets are
+        // never further apart than that, so this changes nothing there (the tolerance is for
+        // the rounding of that difference). Not in damping mode, whose target is the
+        // joint's own position at zero stiffness.
+        for (size_t i = 0; i < 6; ++i) {
+            const double max_delta = cfg_.max_pos_delta_per_cycle[i];
+            if (max_delta > 0.0 && !safety_state_.damping_mode) {
+                const double d = q_des[i] - q_sent_prev[i];
+                if (std::abs(d) > max_delta * (1.0 + 1e-9) + 1e-12) {
+                    q_des[i] = q_sent_prev[i] + std::copysign(max_delta, d);
+                }
+            }
+            q_sent_prev[i] = q_des[i];
+        }
+
         // Update health with safety state
         health_rt_.damping_mode = safety_state_.damping_mode;
         health_rt_.overcurrent_count = safety_state_.overcurrent_count;
@@ -1345,12 +1596,29 @@ void RtControlLoop::rt_thread_func() {
         double gripper_q_sent = std::numeric_limits<double>::quiet_NaN();
         if (health_rt_.comm_loss) {
             if (cfg_.comm_loss_action == CommLossAction::DISABLE && !comm_error_disable_sent) {
-                // Send disable frames ONCE when first entering error state
-                for (size_t i = 0; i < cfg_.motors.size(); ++i) {
+                // Send disable frames ONCE when first entering error state. Into a bus
+                // that answers nothing (tx_cycle false) they wait for a reply first.
+                bool all_out = tx_cycle;
+                for (size_t i = 0; tx_cycle && i < cfg_.motors.size(); ++i) {
                     build_disable_frame(tx_frame, cfg_.motors[i].slave_id);
-                    send_frame(tx_frame, cycle_tx_failed);
+                    if (!send_frame(tx_frame, cycle_tx_failed)) all_out = false;
                 }
-                comm_error_disable_sent = true;
+                if (!tx_cycle) {
+                    listen();
+                } else if (all_out || comm_error_disable_tries >= cfg_.comm_loss_disable_retries) {
+                    // Done, or the adapter refused them as often as the config allows
+                    // (comm_loss_disable_retries, 0: they are sent once either way).
+                    if (!all_out && cfg_.comm_loss_disable_retries > 0) {
+                        std::fprintf(stderr, "%s COMM ERROR: the adapter did not take the switch-off "
+                                     "frames in %d tries\n", cycle_tag(loop_count),
+                                     comm_error_disable_tries + 1);
+                    }
+                    comm_error_disable_sent = true;
+                } else {
+                    ++comm_error_disable_tries;
+                }
+            } else if (cfg_.comm_loss_action == CommLossAction::HOLD && !tx_cycle) {
+                listen();
             } else if (cfg_.comm_loss_action == CommLossAction::HOLD) {
                 // Send MIT with kp=0 (damping only) to gently decelerate
                 for (size_t i = 0; i < 6 && i < cfg_.motors.size(); ++i) {
@@ -1364,6 +1632,9 @@ void RtControlLoop::rt_thread_func() {
                 }
             }
             // In DISABLE mode after first cycle: send nothing (motors already disabled)
+        } else if (!tx_cycle) {
+            // Nothing answered the last frames: no commands into this bus, see above.
+            listen();
         } else {
             // Normal operation — send MIT frames for arm joints
             for (size_t i = 0; i < 6 && i < cfg_.motors.size(); ++i) {
@@ -1390,7 +1661,8 @@ void RtControlLoop::rt_thread_func() {
                     gripper_mode_frames_left = 3;
                     gripper_mode_written_.store(want_mode, std::memory_order_release);
                 }
-                if (gripper_mode_frames_left > 0) {
+                // With a frame limit only while there is room for it and the command after it.
+                if (gripper_mode_frames_left > 0 && (frame_budget <= 0 || unanswered_ + 2 <= frame_budget)) {
                     --gripper_mode_frames_left;
                     build_switch_mode_frame(tx_frame, gm.slave_id, static_cast<uint8_t>(want_mode));
                     send_frame(tx_frame, cycle_tx_failed);
@@ -1507,6 +1779,7 @@ void RtControlLoop::rt_thread_func() {
         }
         sleep_until_ns(next_wakeup);
     }
+    bus_silent_ = frame_budget > 0 && health_rt_.consecutive_empty_cycles >= 2;
     thread_exited_.store(true, std::memory_order_release);
 }
 

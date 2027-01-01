@@ -172,6 +172,23 @@ class DK1RobotConfig:
     # A start that fails switches every motor off again. True: it leaves them as they are,
     # for an arm whose motors were on before the start and carry it.
     keep_on_after_failed_start: bool = False
+    # The motors switch themselves off when no command comes for a set time (their CAN
+    # timeout). A start whose first command would come later than this many ms after the
+    # first motor was switched on is refused. 0: these motors have no such timeout.
+    max_start_gap_ms: int = 0
+    # A start is refused when a joint stands further than this (rad) outside its range.
+    # Negative: no such check.
+    start_limit_slack: float = -1.0
+    # For a bus whose adapter jams when frames get no answer (a CAN adapter whose arm has no
+    # power): the loop never has more than this many frames out without any reply, and a
+    # start is refused when its first frame gets no answer. 0: no limit. Else at least 9.
+    unanswered_frame_limit: int = 0
+    # A start is refused when the gravity model (mjcf_path) cannot be loaded. False: the loop
+    # warns and runs without gravity torques.
+    require_gravity_model: bool = False
+    # After comm loss the loop sends the switch-off frames once. More than 0: when the
+    # adapter refused one, they are sent again in the next cycle, this many times at most.
+    comm_loss_disable_retries: int = 0
 
 
 def DK1_DEFAULT_CONFIG(serial_port: str, mjcf_path: str = _DEFAULT_URDF) -> DK1RobotConfig:

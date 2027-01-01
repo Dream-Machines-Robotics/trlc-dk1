@@ -110,6 +110,26 @@ struct RtLoopConfig {
     // are. For an arm whose motors were on before the start and carry it (the caller
     // read that from them): switched off, the arm would fall.
     bool keep_on_after_failed_start = false;
+    // The motors switch themselves off when no command comes for a set time (their CAN
+    // timeout). A start whose first command would come later than this many ms after the
+    // first motor was switched on is refused. 0: these motors have no such timeout.
+    int max_start_gap_ms = 0;
+    // A start is refused when a joint stands further than this (rad) outside its range
+    // (joint_pos_limits), before the loop thread starts. Negative: no such check.
+    double start_limit_slack = -1.0;
+    // For a bus whose adapter jams when frames get no answer (a CAN adapter whose arm has
+    // no power: every frame waits in it for an acknowledgement that never comes, and after
+    // about 20 it takes nothing more until it is plugged in again). The loop never has more
+    // than this many frames out without any reply, at start, while it runs and at stop. A
+    // start sends one frame first and is refused when it gets no answer. A running loop
+    // that hears nothing sends single frames to listen, then nothing more until the next
+    // start, and the stop sends nothing into a bus that was silent at the end.
+    // 0: no limit (a serial board takes any number of frames). Else at least 9: a cycle
+    // sends seven frames, eight when it writes the gripper's control mode.
+    int unanswered_frame_limit = 0;
+    // A start is refused when model_path is set and the model cannot be loaded. False: the
+    // loop warns and runs without gravity torques.
+    bool require_gravity_model = false;
     // gripper_open_pos: offset from the calibrated zero (hard stop) in the
     // close direction.  A small negative value backs off from the hard stop
     // so the gripper rests force-free when commanded fully open.
@@ -149,6 +169,10 @@ struct RtLoopConfig {
     int tx_frame_timeout_us = 500;
     int max_consecutive_tx_fail_cycles = 50;  // 200 ms at 250 Hz, like the RX side
     CommLossAction comm_loss_action = CommLossAction::DISABLE;
+    // With DISABLE: the switch-off frames are sent once when comm loss begins. 0: once,
+    // whether the adapter took them or not. More: when the adapter refused one, they are
+    // sent again in the next cycle, this many times at most.
+    int comm_loss_disable_retries = 0;
     int per_motor_stale_threshold = 100;    // flag motor after 100 cycles (~400ms)
 
     // Shutdown
@@ -233,6 +257,12 @@ public:
     // time and was abandoned (detached, port left open) - the caller must keep
     // this object alive, since the thread still references it.
     bool stop(int timeout_ms = 2000);
+    // ms from switching the first motor on to the loop's first commands. -1 before, and
+    // for an arm without max_start_gap_ms, whose start is not timed.
+    double start_gap_ms() const {
+        const uint64_t ready = loop_ready_ns_.load(std::memory_order_acquire);
+        return (ready == 0 || first_on_ns_ == 0) ? -1.0 : static_cast<double>(ready - first_on_ns_) / 1e6;
+    }
 
     // Commands (lock-free writes via seqlock)
     void command_joint_pos(const double* q6);
@@ -423,6 +453,28 @@ private:
     // The control mode this loop last wrote into the gripper motor (0 = none). Set in
     // start(), then by the RT thread, read by stop() after the thread has ended.
     std::atomic<int> gripper_mode_written_{0};
+    // Start timing: when the first motor was switched on, and when the loop thread began
+    // its first cycle that sends commands (0: not yet).
+    uint64_t first_on_ns_ = 0;
+    std::atomic<uint64_t> loop_ready_ns_{0};
+    void refuse_late_start(double gap_ms, bool bus_open);
+    // One frame out and the wait for its reply, outside the RT thread. With
+    // cfg_.unanswered_frame_limit it counts frames without a reply, and once the limit is
+    // reached it sends nothing more.
+    size_t exchange(const uint8_t* tx, uint8_t* rx_buf, size_t rx_max, int timeout_us = 2000,
+                    bool switch_off = false);
+    // Frames sent since a reply last came (only counted with cfg_.unanswered_frame_limit).
+    // start() counts it, then the RT thread, then stop() reads it after the thread ended.
+    int unanswered_ = 0;
+    // Per motor, the frames sent since the last one to it (RT thread only).
+    std::array<int, 7> frames_since_ = {};
+    // Set by the RT thread as it ends: it heard nothing for its last cycles, so stop()
+    // sends nothing more into that bus (cfg_.unanswered_frame_limit).
+    bool bus_silent_ = false;
+    // Whether a packet under a motor's own id (slave id) counts as its reply. On a serial
+    // board, as always. Not on a CAN interface, where such a frame is another program's
+    // command to the motor, never the motor's answer.
+    bool reply_by_slave_id_ = true;
 
     // Whole turns taken off each motor's reading (cfg_.wrap_start_position), fixed
     // before the RT thread starts. All zero otherwise.

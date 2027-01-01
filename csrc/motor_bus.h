@@ -23,6 +23,9 @@ class MotorBus {
 public:
     virtual ~MotorBus() = default;
 
+    // The ids the motors answer under, told before open(). A bus that carries other
+    // traffic too (a CAN interface) then hands on only frames with these ids.
+    virtual void expect_replies_from(const uint16_t* /*ids*/, size_t /*n*/) {}
     // Opens the device (a tty path or a CAN interface name). False = could not.
     virtual bool open(const std::string& device) = 0;
     // One 30-byte frame out within timeout_us, never blocking longer. False =

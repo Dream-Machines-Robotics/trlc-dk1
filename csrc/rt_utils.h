@@ -12,6 +12,11 @@ bool detect_rt_kernel();
 // cpu: CPU core to pin to (-1 = no pinning)
 // do_mlockall: lock all memory to prevent page faults
 // loop_hz: control loop frequency, used for macOS THREAD_TIME_CONSTRAINT_POLICY
+// Lock the process's memory now, without a message when it is refused (apply_rt_scheduling
+// says so later). It can take long in a large process, so a caller does it before anything
+// that is on a deadline.
+void lock_memory_early();
+
 bool apply_rt_scheduling(int priority = 80, int cpu = -1, bool do_mlockall = true,
                          double loop_hz = 250.0);
 
