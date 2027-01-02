@@ -435,7 +435,7 @@ class DK1Follower(Robot):
                     obs_dict[f"{name}.pos"] = float(joint_pos[i])
                 obs_dict["gripper.pos"] = float(gripper_pos)
             else:
-                # Latest-via-seqlock (legacy / fallback when alignment isn't available).
+                # The latest state (legacy / fallback when alignment isn't available).
                 joint_state = self._rt_robot.get_joint_state()
                 gripper_state = self._rt_robot.get_gripper_state()
                 for i, name in enumerate(motor_names):

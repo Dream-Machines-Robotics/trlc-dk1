@@ -105,7 +105,11 @@ public:
 
     // Writer (RT thread) only.
     TelemetrySlot& next_slot() { return slots_[w_ % n_]; }
-    void publish() { idx_.store(++w_, std::memory_order_release); }
+    void publish() {
+        idx_.store(++w_, std::memory_order_release);
+        // Whoever sees a part of the next slot also sees this index (read()'s check).
+        std::atomic_thread_fence(std::memory_order_release);
+    }
 
     // Slots published so far (the index the next one will get).
     uint64_t write_index() const { return idx_.load(std::memory_order_acquire); }

@@ -16,7 +16,7 @@ NB_MODULE(_trlc_dk1_rt, m) {
     m.doc() = "TRLC-DK1 real-time control loop (C++ with nanobind)";
     // The version of what this extension and trlc_dk1_control/rt_robot.py agree on. The
     // Python side refuses to start on another number: raise both together (LOOP_API there).
-    m.attr("LOOP_API") = 3;
+    m.attr("LOOP_API") = 4;
 
     // MotorType enum
     nb::enum_<MotorType>(m, "MotorType")

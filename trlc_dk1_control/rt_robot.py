@@ -39,7 +39,7 @@ DEFAULT_MOTORS = _DEFAULT_MOTORS = [
 
 # The version of what this file and the compiled loop (csrc/bindings.cpp) agree on: fields,
 # calls and what they mean. Raise both together whenever one side would misread the other.
-LOOP_API = 3
+LOOP_API = 4
 
 
 def extension_loop_api() -> int | None:
@@ -625,9 +625,9 @@ class DK1RobotRT:
 
     def _loop_stalled_s(self, loop_count: int) -> float | None:
         """Seconds the RT loop's cycle counter has not moved, once past
-        ``_STALL_AFTER_S``; None while it advances. get_health() is a lock-free
-        seqlock read, so this works even when the RT thread itself is wedged —
-        and on native builds that predate the TX watchdog."""
+        ``_STALL_AFTER_S``; None while it advances. get_health() never waits for
+        the loop, so this works even when the RT thread itself is wedged — and on
+        native builds that predate the TX watchdog."""
         now = time.monotonic()
         last = self._last_progress
         if last is None or loop_count != last[0]:

@@ -130,6 +130,9 @@ void RtControlLoop::start() {
     if (running_.load()) {
         throw std::runtime_error("RtControlLoop already running");
     }
+    // Nothing of the last run: until the first cycle a reader gets cycle 0, "no health yet".
+    health_rt_ = HealthState{};
+    health_.publish(health_rt_);
 
     // Validate configuration
     if (cfg_.loop_hz <= 0.0 || cfg_.loop_hz > 10000.0) {
@@ -262,6 +265,7 @@ void RtControlLoop::start() {
     {
         uint64_t s = cmd_seq_.load(std::memory_order_relaxed);
         cmd_seq_.store(s + 1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
         for (int i = 0; i < 6; ++i) {
             cmd_buf_.q_des[static_cast<size_t>(i)] = state_buf_.pos[static_cast<size_t>(i)];
         }
@@ -282,6 +286,9 @@ void RtControlLoop::start() {
         const double gap_ms = static_cast<double>(now_ns() - first_on_ns_) / 1e6;
         if (gap_ms > cfg_.max_start_gap_ms) refuse_late_start(gap_ms, true);
     }
+
+    // What a reader gets until the RT thread's first cycle.
+    state_.publish(state_buf_);
 
     thread_exited_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -442,6 +449,7 @@ bool RtControlLoop::stop(int timeout_ms) {
 void RtControlLoop::command_joint_pos(const double* q6) {
     uint64_t s = cmd_seq_.load(std::memory_order_relaxed);
     cmd_seq_.store(s + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
     std::memcpy(cmd_buf_.q_des.data(), q6, 6 * sizeof(double));
     cmd_buf_.timestamp_ns = now_ns();
     cmd_seq_.store(s + 2, std::memory_order_release);
@@ -451,6 +459,7 @@ void RtControlLoop::command_gripper(double normalized) {
     normalized = std::clamp(normalized, 0.0, gripper_cmd_max_);
     uint64_t s = cmd_seq_.load(std::memory_order_relaxed);
     cmd_seq_.store(s + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
     cmd_buf_.gripper_des = normalized;
     cmd_buf_.timestamp_ns = now_ns();
     cmd_seq_.store(s + 2, std::memory_order_release);
@@ -467,52 +476,30 @@ size_t RtControlLoop::read_telemetry(uint64_t from, TelemetrySlot* out, size_t m
 }
 
 JointState RtControlLoop::get_joint_state() const {
+    const StateBuffer state = state_.read();
     JointState result;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        uint64_t s1 = state_seq_.load(std::memory_order_acquire);
-        if (s1 & 1) continue;
-        for (int i = 0; i < 6; ++i) {
-            result.pos[static_cast<size_t>(i)] = state_buf_.pos[static_cast<size_t>(i)];
-            result.vel[static_cast<size_t>(i)] = state_buf_.vel[static_cast<size_t>(i)];
-            result.torque[static_cast<size_t>(i)] = state_buf_.torque[static_cast<size_t>(i)];
-        }
-        uint64_t s2 = state_seq_.load(std::memory_order_acquire);
-        if (s1 == s2) return result;
-    }
+    std::copy_n(state.pos.begin(), 6, result.pos.begin());
+    std::copy_n(state.vel.begin(), 6, result.vel.begin());
+    std::copy_n(state.torque.begin(), 6, result.torque.begin());
     return result;
 }
 
 GripperState RtControlLoop::get_gripper_state() const {
-    GripperState result;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        uint64_t s1 = state_seq_.load(std::memory_order_acquire);
-        if (s1 & 1) continue;
-        result.pos = state_buf_.pos[6];
-        result.torque = state_buf_.torque[6];
-        result.vel = state_buf_.vel[6];
-        uint64_t s2 = state_seq_.load(std::memory_order_acquire);
-        if (s1 == s2) {
-            const double open_pos = gripper_open_pos_.load(std::memory_order_acquire);
-            double range = gripper_closed_pos_.load(std::memory_order_acquire) - open_pos;
-            if (std::abs(range) > 1e-6) {
-                result.pos = std::clamp((result.pos - open_pos) / range, 0.0, gripper_obs_max_);
-            }
-            return result;
-        }
+    GripperState result = get_gripper_motor_state();
+    const double open_pos = gripper_open_pos_.load(std::memory_order_acquire);
+    const double range = gripper_closed_pos_.load(std::memory_order_acquire) - open_pos;
+    if (std::abs(range) > 1e-6) {
+        result.pos = std::clamp((result.pos - open_pos) / range, 0.0, gripper_obs_max_);
     }
     return result;
 }
 
 GripperState RtControlLoop::get_gripper_motor_state() const {
+    const StateBuffer state = state_.read();
     GripperState result;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        uint64_t s1 = state_seq_.load(std::memory_order_acquire);
-        if (s1 & 1) continue;
-        result.pos = state_buf_.pos[6];
-        result.torque = state_buf_.torque[6];
-        result.vel = state_buf_.vel[6];
-        if (state_seq_.load(std::memory_order_acquire) == s1) return result;
-    }
+    result.pos = state.pos[6];
+    result.torque = state.torque[6];
+    result.vel = state.vel[6];
     return result;
 }
 
@@ -528,6 +515,7 @@ void RtControlLoop::set_gripper_drive(GripperDrive drive) {
 void RtControlLoop::command_gripper_mit(double kp, double kd, double q, double dq, double tau) {
     uint64_t s = gmit_seq_.load(std::memory_order_relaxed);
     gmit_seq_.store(s + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
     gmit_buf_.kp = kp;
     gmit_buf_.kd = kd;
     gmit_buf_.q = q;
@@ -545,12 +533,13 @@ bool RtControlLoop::get_state_at(uint64_t ts_ns, TimedJointSnapshot& out) const 
     // oldest looking for one with ts_mono_ns <= ts_ns, copy out, then re-load
     // write_idx to verify the slot they read wasn't overwritten between the
     // first load and the copy. If the slot was lapped (new_idx - found_idx
-    // > STATE_RING_SIZE), retry up to a few times.
+    // >= STATE_RING_SIZE), retry up to a few times.
     constexpr int MAX_ATTEMPTS = 4;
     for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
         const uint64_t idx = state_ring_write_idx_.load(std::memory_order_acquire);
         if (idx == 0) return false;
-        const size_t scan = std::min<size_t>(STATE_RING_SIZE, idx);
+        // Not the oldest slot of a full ring: it is the one the writer fills next.
+        const size_t scan = std::min<size_t>(STATE_RING_SIZE - 1, idx);
         size_t found_slot = 0;
         uint64_t found_slot_idx = 0;
         bool found = false;
@@ -586,8 +575,10 @@ bool RtControlLoop::get_state_at(uint64_t ts_ns, TimedJointSnapshot& out) const 
         if (!found) return false;
 
         // Verify the slot we copied wasn't overwritten while we were reading it.
-        const uint64_t new_idx = state_ring_write_idx_.load(std::memory_order_acquire);
-        if (new_idx - found_slot_idx <= STATE_RING_SIZE) {
+        // At new_idx == found_slot_idx + STATE_RING_SIZE the writer is filling this slot.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t new_idx = state_ring_write_idx_.load(std::memory_order_relaxed);
+        if (new_idx - found_slot_idx < STATE_RING_SIZE) {
             return true;  // slot still in-ring
         }
         // Otherwise the producer lapped us. Retry.
@@ -595,17 +586,7 @@ bool RtControlLoop::get_state_at(uint64_t ts_ns, TimedJointSnapshot& out) const 
     return false;  // gave up after MAX_ATTEMPTS races
 }
 
-HealthState RtControlLoop::get_health() const {
-    HealthState result;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        uint64_t s1 = health_seq_.load(std::memory_order_acquire);
-        if (s1 & 1) continue;
-        result = health_buf_;
-        uint64_t s2 = health_seq_.load(std::memory_order_acquire);
-        if (s1 == s2) return result;
-    }
-    return result;  // best effort
-}
+HealthState RtControlLoop::get_health() const { return health_.read(); }
 
 void RtControlLoop::reset_errors(int timeout_ms) {
     if (!running_.load(std::memory_order_acquire)) return;
@@ -1200,12 +1181,19 @@ void RtControlLoop::rt_thread_func() {
     // same core) reuses it. Starting from a default CommandBuffer instead once
     // commanded q=0 / gripper open for a cycle and logged the command's age as
     // the machine's uptime ("No command for 270569.42 s", bumblebee 2026-09-30).
+    // It starts as what start() wrote: hold where the arm is, never zeros.
     CommandBuffer last_cmd;
+    std::copy_n(cur_pos.begin(), 6, last_cmd.q_des.begin());
+    last_cmd.timestamp_ns = now_ns();
     for (int attempt = 0; attempt < 1000; ++attempt) {
         uint64_t s1 = cmd_seq_.load(std::memory_order_acquire);
         if (s1 & 1) continue;
-        last_cmd = cmd_buf_;
-        if (cmd_seq_.load(std::memory_order_acquire) == s1) break;
+        const CommandBuffer snap = cmd_buf_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (cmd_seq_.load(std::memory_order_relaxed) == s1) {
+            last_cmd = snap;
+            break;
+        }
     }
 
     // Command-timeout watchdog: timestamp of the command we last warned about, so
@@ -1375,14 +1363,13 @@ void RtControlLoop::rt_thread_func() {
             }
         }
 
-        // 3. Write state (seqlock) — so Python sees the latest even during computation
+        // 3. Write state — so Python sees the latest even during computation
         {
-            uint64_t s = state_seq_.load(std::memory_order_relaxed);
-            state_seq_.store(s + 1, std::memory_order_release);
-            state_buf_.pos = cur_pos;
-            state_buf_.vel = cur_vel;
-            state_buf_.torque = cur_torque;
-            state_seq_.store(s + 2, std::memory_order_release);
+            StateBuffer state;
+            state.pos = cur_pos;
+            state.vel = cur_vel;
+            state.torque = cur_torque;
+            state_.publish(state);
         }
 
         // 3b. Also push to the timestamped state ring (used by get_state_at).
@@ -1392,6 +1379,8 @@ void RtControlLoop::rt_thread_func() {
         //     weren't lapped by re-reading write_idx after copying the slot.
         {
             const uint64_t idx = state_ring_write_idx_.load(std::memory_order_relaxed);
+            // Whoever sees a part of this sample also sees idx (get_state_at's check).
+            std::atomic_thread_fence(std::memory_order_release);
             RingSlot& r = state_ring_[idx % STATE_RING_SIZE];
             r.ts_mono_ns = now_ns();
             r.pos = cur_pos;
@@ -1400,14 +1389,9 @@ void RtControlLoop::rt_thread_func() {
             state_ring_write_idx_.store(idx + 1, std::memory_order_release);
         }
 
-        // Publish health state (seqlock)
+        // Publish health state
         health_rt_.loop_count = loop_count;
-        {
-            uint64_t s = health_seq_.load(std::memory_order_relaxed);
-            health_seq_.store(s + 1, std::memory_order_release);
-            health_buf_ = health_rt_;
-            health_seq_.store(s + 2, std::memory_order_release);
-        }
+        health_.publish(health_rt_);
 
         // During warmup, send refresh frames only (no MIT commands).
         // This populates cur_pos from actual motor feedback before we start controlling.
@@ -1429,6 +1413,7 @@ void RtControlLoop::rt_thread_func() {
             if (loop_count == WARMUP_CYCLES) {
                 uint64_t s = cmd_seq_.load(std::memory_order_relaxed);
                 cmd_seq_.store(s + 1, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_release);
                 for (int i = 0; i < 6; ++i) {
                     cmd_buf_.q_des[static_cast<size_t>(i)] = cur_pos[static_cast<size_t>(i)];
                 }
@@ -1493,7 +1478,8 @@ void RtControlLoop::rt_thread_func() {
             uint64_t s1 = cmd_seq_.load(std::memory_order_acquire);
             if (s1 & 1) continue;
             CommandBuffer snap = cmd_buf_;
-            if (cmd_seq_.load(std::memory_order_acquire) == s1) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (cmd_seq_.load(std::memory_order_relaxed) == s1) {
                 last_cmd = snap;
                 cmd_ok = true;
             }
@@ -1700,7 +1686,8 @@ void RtControlLoop::rt_thread_func() {
                             uint64_t s1 = gmit_seq_.load(std::memory_order_acquire);
                             if (s1 & 1) continue;
                             GripperMitCommand snap = gmit_buf_;
-                            if (gmit_seq_.load(std::memory_order_acquire) == s1) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            if (gmit_seq_.load(std::memory_order_relaxed) == s1) {
                                 last_gmit = snap;
                                 break;
                             }

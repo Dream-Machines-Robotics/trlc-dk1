@@ -10,6 +10,7 @@
 
 #include "dm_protocol.h"
 #include "gravity_comp.h"
+#include "latest.h"
 #include "motor_defs.h"
 #include "perf_counters.h"
 #include "safety.h"
@@ -277,7 +278,7 @@ public:
     void command_joint_pos(const double* q6);
     void command_gripper(double normalized);  // 0=open, 1=closed
 
-    // State (lock-free reads via seqlock)
+    // State (lock-free reads, always whole: latest.h)
     JointState get_joint_state() const;
     GripperState get_gripper_state() const;
     // The gripper motor itself: position in rad, speed in rad/s, torque in Nm.
@@ -310,7 +311,9 @@ public:
     // as the reference T and asks every other sensor for its state at T.
     bool get_state_at(uint64_t ts_ns, TimedJointSnapshot& out) const;
 
-    // Health and error state (lock-free read via seqlock)
+    // Health and error state (lock-free read, always whole: latest.h). From start() to the
+    // first cycle it is empty: loop_count is 0. A state code of 0 means "off" only once that
+    // motor has answered, which takes some cycles of the warm-up.
     HealthState get_health() const;
 
     // Reset safety errors (damping mode, overcurrent, overspeed, comm loss).
@@ -395,9 +398,10 @@ private:
     alignas(64) CommandBuffer cmd_buf_;
     alignas(64) std::atomic<uint64_t> cmd_seq_{0};
 
-    // State seqlock (RT writes, Python reads)
-    alignas(64) StateBuffer state_buf_;
-    alignas(64) std::atomic<uint64_t> state_seq_{0};
+    // What start() reads of the motors, the RT thread's first state.
+    StateBuffer state_buf_;
+    // The newest state (RT writes, Python reads)
+    Latest<StateBuffer> state_;
 
     // Timestamped state ring (RT writes, Python reads via get_state_at).
     // 256 slots at 250 Hz ≈ 1 s of history — plenty of margin for aligning
@@ -412,9 +416,8 @@ private:
     alignas(64) std::array<RingSlot, STATE_RING_SIZE> state_ring_;
     alignas(64) std::atomic<uint64_t> state_ring_write_idx_{0};
 
-    // Health seqlock (RT writes, Python reads)
-    alignas(64) HealthState health_buf_;
-    alignas(64) std::atomic<uint64_t> health_seq_{0};
+    // The newest health (RT writes, Python reads)
+    Latest<HealthState> health_;
 
     // RT-thread-only mutable health tracking
     HealthState health_rt_;
