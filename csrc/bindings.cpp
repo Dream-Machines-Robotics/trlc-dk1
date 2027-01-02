@@ -14,6 +14,9 @@ using namespace trlc;
 
 NB_MODULE(_trlc_dk1_rt, m) {
     m.doc() = "TRLC-DK1 real-time control loop (C++ with nanobind)";
+    // The version of what this extension and trlc_dk1_control/rt_robot.py agree on. The
+    // Python side refuses to start on another number: raise both together (LOOP_API there).
+    m.attr("LOOP_API") = 3;
 
     // MotorType enum
     nb::enum_<MotorType>(m, "MotorType")
@@ -41,7 +44,16 @@ NB_MODULE(_trlc_dk1_rt, m) {
         .def_rw("name", &MotorDescriptor::name)
         .def_rw("type", &MotorDescriptor::type)
         .def_rw("slave_id", &MotorDescriptor::slave_id)
-        .def_rw("master_id", &MotorDescriptor::master_id);
+        .def_rw("master_id", &MotorDescriptor::master_id)
+        .def_rw("q_max", &MotorDescriptor::q_max)
+        .def_rw("dq_max", &MotorDescriptor::dq_max)
+        .def_rw("tau_max", &MotorDescriptor::tau_max);
+
+    // GripperDrive enum
+    nb::enum_<GripperDrive>(m, "GripperDrive")
+        .value("POSITION", GripperDrive::POSITION)
+        .value("REST", GripperDrive::REST)
+        .value("MIT", GripperDrive::MIT);
 
     // PerfSnapshot
     nb::class_<PerfSnapshot>(m, "PerfSnapshot")
@@ -60,6 +72,29 @@ NB_MODULE(_trlc_dk1_rt, m) {
     nb::class_<RtLoopConfig>(m, "RtLoopConfig")
         .def(nb::init<>())
         .def_rw("serial_port", &RtLoopConfig::serial_port)
+        .def_rw("transport", &RtLoopConfig::transport)
+        .def_rw("open_settle_ms", &RtLoopConfig::open_settle_ms)
+        .def_rw("write_joint_mode_on_start", &RtLoopConfig::write_joint_mode_on_start)
+        .def_rw("clear_errors_on_start", &RtLoopConfig::clear_errors_on_start)
+        .def_rw("wrap_start_position", &RtLoopConfig::wrap_start_position)
+        .def_rw("gripper_home_at_start", &RtLoopConfig::gripper_home_at_start)
+        .def_rw("gripper_mode_on_stop", &RtLoopConfig::gripper_mode_on_stop)
+        .def_rw("gripper_mit_at_start", &RtLoopConfig::gripper_mit_at_start)
+        .def_rw("keep_on_after_failed_start", &RtLoopConfig::keep_on_after_failed_start)
+        .def_rw("max_start_gap_ms", &RtLoopConfig::max_start_gap_ms)
+        .def_rw("start_limit_slack", &RtLoopConfig::start_limit_slack)
+        .def_rw("unanswered_frame_limit", &RtLoopConfig::unanswered_frame_limit)
+        .def_rw("require_gravity_model", &RtLoopConfig::require_gravity_model)
+        .def_rw("comm_loss_disable_retries", &RtLoopConfig::comm_loss_disable_retries)
+        .def_prop_rw("gravity_comp_joint_scale",
+            [](const RtLoopConfig& c) {
+                return nb::ndarray<nb::numpy, const double, nb::shape<6>>(
+                    c.gravity_comp_joint_scale.data(), {6});
+            },
+            [](RtLoopConfig& c, nb::ndarray<nb::numpy, const double, nb::shape<6>> arr) {
+                const double* p = arr.data();
+                for (int i = 0; i < 6; ++i) c.gravity_comp_joint_scale[static_cast<size_t>(i)] = p[i];
+            })
         .def_rw("label", &RtLoopConfig::label)
         .def_rw("tx_frame_timeout_us", &RtLoopConfig::tx_frame_timeout_us)
         .def_rw("max_consecutive_tx_fail_cycles", &RtLoopConfig::max_consecutive_tx_fail_cycles)
@@ -169,7 +204,8 @@ NB_MODULE(_trlc_dk1_rt, m) {
     // GripperState
     nb::class_<GripperState>(m, "GripperState")
         .def_ro("pos", &GripperState::pos)
-        .def_ro("torque", &GripperState::torque);
+        .def_ro("torque", &GripperState::torque)
+        .def_ro("vel", &GripperState::vel);
 
     // TimedJointSnapshot — returned by get_state_at() for time-aligned reads.
     nb::class_<TimedJointSnapshot>(m, "TimedJointSnapshot")
@@ -200,6 +236,11 @@ NB_MODULE(_trlc_dk1_rt, m) {
             nb::list result;
             for (int i = 0; i < 7; ++i) result.append(h.motor_stale[i]);
             return result;
+        })
+        .def_prop_ro("motor_state_code", [](const HealthState& h) {
+            nb::list result;
+            for (int i = 0; i < 7; ++i) result.append(static_cast<int>(h.motor_state_code[i]));
+            return result;
         });
 
     // RtControlLoop
@@ -220,6 +261,17 @@ NB_MODULE(_trlc_dk1_rt, m) {
         .def("command_gripper", &RtControlLoop::command_gripper)
         .def("get_joint_state", &RtControlLoop::get_joint_state)
         .def("get_gripper_state", &RtControlLoop::get_gripper_state)
+        .def("get_gripper_motor_state", &RtControlLoop::get_gripper_motor_state)
+        .def("set_gripper_range", &RtControlLoop::set_gripper_range, nb::arg("open_pos"), nb::arg("closed_pos"),
+             "Where gripper command 0 (open) and 1 (closed) are, as motor positions in rad.")
+        .def("set_gripper_drive", &RtControlLoop::set_gripper_drive, nb::arg("drive"),
+             "What the gripper motor gets from the next cycle on (GripperDrive).")
+        .def("gripper_drive", &RtControlLoop::gripper_drive)
+        .def("command_gripper_mit", &RtControlLoop::command_gripper_mit,
+             nb::arg("kp"), nb::arg("kd"), nb::arg("q"), nb::arg("dq"), nb::arg("tau"),
+             "The MIT command of GripperDrive.MIT. Not refreshed for command_timeout_s, the gripper rests.")
+        .def("gripper_ctrl_mode", &RtControlLoop::gripper_ctrl_mode,
+             "The control mode the gripper motor last acknowledged, -1 = none yet.")
         .def("get_state_at",
              [](const RtControlLoop& loop, uint64_t ts_ns) -> nb::object {
                  TimedJointSnapshot snap;
@@ -233,6 +285,7 @@ NB_MODULE(_trlc_dk1_rt, m) {
              "is the latest sample at-or-before the requested time; None if no "
              "such sample is available in the ~1s ring of recent state.")
         .def("get_health", &RtControlLoop::get_health)
+        .def("start_gap_ms", &RtControlLoop::start_gap_ms)
         .def("reset_errors", &RtControlLoop::reset_errors, nb::arg("timeout_ms") = 100,
              nb::call_guard<nb::gil_scoped_release>())
         .def("set_accel_guard", &RtControlLoop::set_accel_guard, nb::arg("on"),

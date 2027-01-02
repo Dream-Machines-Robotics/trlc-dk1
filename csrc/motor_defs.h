@@ -58,6 +58,22 @@ struct MotorDescriptor {
     MotorType type;
     uint16_t slave_id;
     uint16_t master_id;
+    // The ranges this motor encodes position, speed and torque with (its PMAX, VMAX and
+    // TMAX registers), when they are known to differ from the table of its type. 0 = the
+    // table's value. A motor and its driver must agree on them: every MIT frame and every
+    // state reply is scaled by them.
+    float q_max = 0.0f;
+    float dq_max = 0.0f;
+    float tau_max = 0.0f;
 };
+
+// The ranges to encode and decode this motor's frames with: its own where given, else its type's.
+inline MotorLimits limits_of(const MotorDescriptor& m) {
+    MotorLimits lim = get_limits(m.type);
+    if (m.q_max > 0.0f) lim.q_max = m.q_max;
+    if (m.dq_max > 0.0f) lim.dq_max = m.dq_max;
+    if (m.tau_max > 0.0f) lim.tau_max = m.tau_max;
+    return lim;
+}
 
 } // namespace trlc

@@ -135,6 +135,61 @@ class DK1RobotConfig:
     EMIT_VELOCITY_SCALE: float = 100.0     # rad/s multiplier for EMIT mode
     EMIT_CURRENT_SCALE: float = 1000.0     # A multiplier for EMIT mode
 
+    # --- What an arm can differ in. Every default below is a DK1's, so a DK1 needs none
+    # of them. Another arm on the same motors is described with them (csrc/control_loop.h
+    # says what each does in the loop) and runs on the same loop.
+    # How the motors are reached: "serial" (a serial USB-CAN board at serial_port) or
+    # "socketcan" (serial_port is then a CAN interface name).
+    transport: str = "serial"
+    # Wait after the bus is opened before the first frame (a serial board needs it).
+    open_settle_ms: int = 500
+    # Commanded joint targets stay this far (rad) inside joint_pos_limits. 0 for an arm
+    # that rests on a joint limit: it could otherwise never be sent to its rest pose.
+    limit_buffer: float = 0.05
+    # The seven motors, joints 1 to 6 then the gripper: dicts with name, type ("DM4310",
+    # "DM4340", ...), slave_id, master_id and, where the motor's own ranges differ from its
+    # type's, q_max / dq_max / tau_max. None = a DK1's (rt_robot.DEFAULT_MOTORS).
+    motors: list[dict] | None = None
+    # Per joint, on top of gravity_comp_scale.
+    gravity_comp_joint_scale: np.ndarray = field(default_factory=lambda: np.ones(6))
+    # Write MIT into the joints' control mode register at start (motor memory, not flash).
+    write_joint_mode_on_start: bool = True
+    # Clear latched motor faults before switching the motors on (motors with a CAN timeout).
+    clear_errors_on_start: bool = False
+    # Count every motor's position from the turn it is in at start.
+    wrap_start_position: bool = False
+    # The loop homes the gripper at start and stores the open stop as the motor's zero.
+    # False: the loop writes and moves nothing on the gripper, and the caller finds its
+    # stops with the loop running (DK1RobotRT.set_gripper_drive / set_gripper_range).
+    gripper_home_at_start: bool = True
+    # On disconnect, a gripper motor the loop switched to mode 4 is switched off and set
+    # back to this control mode (1 = MIT). 0 = left as it is.
+    gripper_mode_on_stop: int = 0
+    # Only without gripper_home_at_start: the caller read another control mode than MIT from
+    # the gripper motor (a run that was killed left it in mode 4). The start then switches
+    # the motor off and writes MIT into its memory before it is switched on.
+    gripper_mit_at_start: bool = False
+    # A start that fails switches every motor off again. True: it leaves them as they are,
+    # for an arm whose motors were on before the start and carry it.
+    keep_on_after_failed_start: bool = False
+    # The motors switch themselves off when no command comes for a set time (their CAN
+    # timeout). A start whose first command would come later than this many ms after the
+    # first motor was switched on is refused. 0: these motors have no such timeout.
+    max_start_gap_ms: int = 0
+    # A start is refused when a joint stands further than this (rad) outside its range.
+    # Negative: no such check.
+    start_limit_slack: float = -1.0
+    # For a bus whose adapter jams when frames get no answer (a CAN adapter whose arm has no
+    # power): the loop never has more than this many frames out without any reply, and a
+    # start is refused when its first frame gets no answer. 0: no limit. Else at least 9.
+    unanswered_frame_limit: int = 0
+    # A start is refused when the gravity model (mjcf_path) cannot be loaded, also when none is
+    # named. False: the loop warns and runs without gravity torques.
+    require_gravity_model: bool = False
+    # After comm loss the loop sends the switch-off frames once. More than 0: when the
+    # adapter refused one, they are sent again in the next cycle, this many times at most.
+    comm_loss_disable_retries: int = 0
+
 
 def DK1_DEFAULT_CONFIG(serial_port: str, mjcf_path: str = _DEFAULT_URDF) -> DK1RobotConfig:
     """Return a default DK1RobotConfig for the standard 6-DOF arm + gripper."""

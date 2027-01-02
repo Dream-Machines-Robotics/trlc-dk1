@@ -119,6 +119,13 @@ inline void build_set_zero_frame(uint8_t* buf30, uint16_t slave_id) {
     build_send_frame(buf30, slave_id, data);
 }
 
+// Clears a latched motor fault (over-voltage, communication lost, ...). A motor whose
+// CAN timeout ran out reports "communication lost" and ignores enable until it got this.
+inline void build_clear_error_frame(uint8_t* buf30, uint16_t slave_id) {
+    uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB};
+    build_send_frame(buf30, slave_id, data);
+}
+
 // --- Refresh motor status (0x7FF + 0xCC) ---
 
 inline void build_refresh_frame(uint8_t* buf30, uint16_t slave_id) {
@@ -240,6 +247,21 @@ inline bool is_param_response(const uint8_t* packet) {
     return data[0] != 0x00 &&   // slave-id low byte names a real motor
            data[1] == 0x00 &&   // slave-id high byte (ids 1..127); a state frame's here is the position high byte (~0x80)
            data[3] < 0x80;      // RID is a real register; a state frame's here is the velocity high byte (~0x80)
+}
+
+// The register and the integer value a parameter acknowledgement (is_param_response) carries.
+// For the control mode (RID 10) this is the mode the motor now runs in.
+struct ParamAck {
+    uint8_t slave_id;
+    uint8_t rid;
+    uint32_t value;
+};
+
+inline ParamAck decode_param_ack(const uint8_t* packet) {
+    const uint8_t* data = packet + 7;
+    return ParamAck{data[0], data[3],
+                    static_cast<uint32_t>(data[4]) | (static_cast<uint32_t>(data[5]) << 8) |
+                    (static_cast<uint32_t>(data[6]) << 16) | (static_cast<uint32_t>(data[7]) << 24)};
 }
 
 class PacketParser {

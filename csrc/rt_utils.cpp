@@ -50,6 +50,8 @@ bool detect_rt_kernel() {
 #endif
 }
 
+void lock_memory_early() { (void)mlockall(MCL_CURRENT | MCL_FUTURE); }
+
 bool apply_rt_scheduling(int priority, int cpu, bool do_mlockall, double loop_hz) {
     bool success = true;
 

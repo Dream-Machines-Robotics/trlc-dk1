@@ -259,6 +259,7 @@ def test_an_old_native_build_still_connects(monkeypatch):
         RtLoopConfig=OldCfg,
         MotorDescriptor=lambda: SimpleNamespace(),
         MotorType=native.MotorType,
+        LOOP_API=rt_robot.LOOP_API,
     )
     monkeypatch.setitem(__import__("sys").modules, "trlc_dk1_control._trlc_dk1_rt", fake)
     robot = rt_robot.DK1RobotRT(DK1RobotConfig(serial_port="/dev/null", telemetry=True))

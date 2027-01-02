@@ -221,13 +221,8 @@ class DK1Follower(Robot):
             stiff_arm.log_on(str(self), side, arm, strong_torque)
         # Dev toggle stiff-arm: every joint's kp times one factor, the same on both arms.
         # 1.0 = off: nothing is passed.
-        factor = stiff_arm.factor()
-        if factor != 1.0:
-            normal = DK1RobotConfig()
-            scaled = stiff_arm.scaled_gains(factor, normal.arm_kp, normal.arm_kd)
-            gains = {"arm_kp": np.array(scaled.kp, dtype=np.float64),
-                     "arm_kd": np.array(scaled.kd, dtype=np.float64)}
-            stiff_arm.log_scaled(str(self), scaled, normal.arm_kp)
+        normal = DK1RobotConfig()
+        gains = stiff_arm.run_gains(str(self), normal.arm_kp, normal.arm_kd) or gains
         # Dev toggle richer-telemetry (telemetry.py): only in a run of the hub, which
         # names the log folder. None = off, nothing changes.
         log_dir = telemetry.log_dir()
