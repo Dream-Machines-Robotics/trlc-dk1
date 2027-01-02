@@ -244,6 +244,13 @@ int main(int argc, char** argv) {
         std::printf("test_dk1_frames: %zu frames written\n", frames.size());
         // For compare_dk1_frames.sh: the biggest step, in speed caps, and its joint.
         std::printf("biggest-step %.2f %d\n", biggest, joint);
+        // And the cycles of the run "refused": no frame in [from, to), all the same again from.
+        // After the gap a loop that makes up the way in one step and one that goes on from
+        // the last target sent do not send a joint the same again (the first may end in
+        // damping mode). From the cycle in which the loop gives up on a silent bus they do.
+        const RtLoopConfig defaults;
+        std::printf("refused-cycles %d %d %d\n", kRefusedFrom, kRefusedTo,
+                    kAllSilentAt + defaults.max_consecutive_empty_cycles);
         return 0;
     }
     const std::vector<std::string> rec = record_of(frames);

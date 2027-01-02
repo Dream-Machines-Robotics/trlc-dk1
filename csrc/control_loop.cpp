@@ -1188,6 +1188,8 @@ void RtControlLoop::rt_thread_func() {
     // slew rate, not in one cycle.
     std::array<double, 6> q_sent_prev = {};
     for (size_t i = 0; i < 6; ++i) q_sent_prev[i] = cur_pos[i];
+    // The cycles in a row in which a joint's command did not reach its motor (step 10b).
+    std::array<int, 6> missed_cycles = {};
     // cfg_.unanswered_frame_limit: 0 = frames are not counted.
     const int frame_budget = cfg_.unanswered_frame_limit;
     // TX watchdog: set when a frame write fails in the current cycle.
@@ -1523,6 +1525,9 @@ void RtControlLoop::rt_thread_func() {
         }
 
         // 7. Slew rate limiting + optional acceleration guard (slew.h)
+        // The guard's speed before this cycle's step, for a joint whose command is not
+        // written (step 10b).
+        const std::array<double, 6> slew_step_before = slew_step_prev_;
         for (int i = 0; i < 6; ++i) {
             const size_t j = static_cast<size_t>(i);
             double max_delta = cfg_.max_pos_delta_per_cycle[j];
@@ -1724,16 +1729,25 @@ void RtControlLoop::rt_thread_func() {
         // 10b. The last target each joint's motor was sent, which the next cycle's step is
         // counted from (step 9). On every arm and bus: a joint whose command was not written
         // this cycle (the adapter refused the write, no commands into a bus that answers
-        // nothing, comm loss) keeps its last one, and its slew target waits there with the
-        // acceleration guard at zero. Else the slew target would run on unseen: the first
-        // command after the gap would ask for all of that way in one step, or, cut to one
-        // step, start at the full slew rate without the guard.
+        // nothing, comm loss) keeps its last one, and its slew target waits there. Else the
+        // slew target would run on unseen: the first command after the gap would ask for all
+        // of that way in one step.
+        // The acceleration guard keeps the speed the joint had (for it the cycle did not
+        // happen), so a single frame an adapter does not take costs that joint one cycle
+        // and no new ramp, and a write that fails in the middle of a cycle does not put the
+        // joints after it out of step with the ones before. After
+        // kMissedCyclesBeforeRest cycles in a row the joint has stopped at its last target,
+        // and going on at the old speed would be the step in speed the guard is there to
+        // prevent: then it starts from rest.
         for (size_t i = 0; i < 6; ++i) {
             if (target_written[i]) {
                 q_sent_prev[i] = q_des[i];
+                missed_cycles[i] = 0;
             } else {
                 slew_target_[i] = q_sent_prev[i];
-                slew_step_prev_[i] = 0.0;
+                if (missed_cycles[i] < kMissedCyclesBeforeRest) ++missed_cycles[i];
+                slew_step_prev_[i] =
+                    missed_cycles[i] >= kMissedCyclesBeforeRest ? 0.0 : slew_step_before[i];
             }
         }
 

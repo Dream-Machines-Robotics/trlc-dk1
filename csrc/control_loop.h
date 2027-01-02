@@ -23,6 +23,15 @@ enum class CommLossAction : int {
     DISABLE = 1,  // Send disable frames to all motors — motors go limp
 };
 
+// A joint whose command did not reach its motor for this many cycles in a row starts again
+// from rest under the acceleration guard. Up to there it goes on at the speed it had.
+// Five cycles are 20 ms at 250 Hz: a frame or two that an adapter does not take (a DK1's
+// serial board has 500 microseconds for a write) are over before the motor, which holds its
+// last target, has slowed down, and a new ramp there would make the arm jerky and slow with
+// the guard on. After 20 ms the motor stands, and the gaps this is for (a bus that is quiet,
+// a CAN interface that is down) are longer than that.
+constexpr int kMissedCyclesBeforeRest = 5;
+
 // What the loop sends to the gripper motor each cycle (set_gripper_drive).
 enum class GripperDrive : int {
     POSITION = 0,  // target position with a speed and a current limit (motor mode 4)

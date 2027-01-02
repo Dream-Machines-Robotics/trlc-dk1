@@ -122,8 +122,27 @@ else
     different faults "the run with faults"; rc=1
 fi
 
-# The run in which the board takes no frame from cycle 100 to 129.
-GAP_END=130
+# The run in which the board takes no frame for a while. Its cycles come from the test
+# itself (test_dk1_frames.cpp): the first cycle the board takes frames again, and the cycle
+# in which the loop gives up on a silent bus, from which two loops send the same again.
+# A line's frame is the serial board's: the CAN id in its hex characters 27 to 34 (low byte
+# first), the motor command's 8 bytes from character 43 (position, speed, kp from 50).
+GAP_END="$(awk '$1 == "refused-cycles" { print $3 }' "$OUT/tree.refused.out")"
+SAME_FROM="$(awk '$1 == "refused-cycles" { print $4 }' "$OUT/tree.refused.out")"
+if [ -z "$GAP_END" ] || [ -z "$SAME_FROM" ]; then
+    echo "The test did not say in which cycles the board takes no frame: the comparison means nothing." >&2
+    exit 1
+fi
+before() { awk -v g="$GAP_END" '$2 < g' "$OUT/$1.refused.txt"; }
+after() { awk -v g="$SAME_FROM" '$2 >= g' "$OUT/$1.refused.txt"; }
+# Every frame that is not the loop's command to one of the six joints: the gripper's, the
+# board's own, the ones of start and stop. They are the same over the whole run.
+others() { awk '!($1 == "L" && substr($4, 27, 8) ~ /^0[1-6]000000$/)' "$OUT/$1.refused.txt"; }
+# The first cycle after the gap in which a joint gets a damping command (kp 0).
+damping_from() {
+    awk -v g="$GAP_END" -v e="$SAME_FROM" '$1 == "L" && $2 >= g && $2 < e && substr($4, 27, 8) ~ /^0[1-6]000000$/ \
+        && substr($4, 50, 3) == "000" { print $2; exit }' "$OUT/$1.refused.txt"
+}
 step() { awk '$1 == "biggest-step" { print $2 }' "$OUT/$1.refused.out"; }
 joint() { awk '$1 == "biggest-step" { print $3 }' "$OUT/$1.refused.out"; }
 within_cap() { awk -v s="$1" 'BEGIN { exit !(s != "" && s <= 1.05) }'; }
@@ -133,17 +152,26 @@ if cmp -s "$OUT/base.refused.txt" "$OUT/tree.refused.txt"; then
         echo "DIFFERENT from what is wanted: after the gap joint $(joint tree) is asked for $(step tree) times its speed cap in one cycle, by both." >&2
         rc=1
     fi
-elif cmp -s <(awk -v g="$GAP_END" '$2 < g' "$OUT/base.refused.txt") <(awk -v g="$GAP_END" '$2 < g' "$OUT/tree.refused.txt") \
+elif cmp -s <(before base) <(before tree) && [ -n "$(after tree)" ] && cmp -s <(after base) <(after tree) \
+    && [ -n "$(others tree)" ] && cmp -s <(others base) <(others tree) && [ -z "$(damping_from tree)" ] \
     && within_cap "$(step tree)" && ! within_cap "$(step base)"; then
     echo "EXPECTED DIFFERENCE, no fault (the run in which the board takes no frame for 30 cycles):"
-    echo "  the same $(awk -v g="$GAP_END" '$2 < g' "$OUT/tree.refused.txt" | wc -l | tr -d ' ') frames up to the first one the board takes again. Then the loop of $BASE asks"
+    echo "  the same $(before tree | wc -l | tr -d ' ') frames up to the first one the board takes again. Then the loop of $BASE asks"
     echo "  joint $(joint base) for $(step base) times its speed cap in one cycle, all the way its target moved meanwhile."
     echo "  This tree asks no joint for more than its speed cap (the most: $(step tree) times, joint $(joint tree)): it goes"
     echo "  on from the last target the motor was sent. A DK1 gets this rule on purpose."
+    echo "  The same over the whole run: the $(others tree | wc -l | tr -d ' ') frames that are no joint command (the gripper's, start and stop)."
+    echo "  The same again from cycle $SAME_FROM on, when the bus is silent and the loop gives up: all $(after tree | wc -l | tr -d ' ') frames."
+    if [ -n "$(damping_from base)" ]; then
+        echo "  In between the joints' commands differ: the loop of $BASE switches to damping mode in cycle $(damping_from base)"
+        echo "  after its step and stays there. This tree never does."
+    fi
 else
     different refused "the run with refused writes, and not in the expected way"
     echo "Expected: the same frames before cycle $GAP_END, then a step over the speed cap from the loop of $BASE" \
-        "(it asks for $(step base) times the cap) and none from this tree (it asks for $(step tree) times)."
+        "(it asks for $(step base) times the cap) and none from this tree (it asks for $(step tree) times)," \
+        "no damping mode in this tree, the same frames that are no joint command over the whole run," \
+        "and all frames the same again from cycle $SAME_FROM on."
     rc=1
 fi
 exit "$rc"

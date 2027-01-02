@@ -633,6 +633,135 @@ void test_a_dk1_whose_serial_board_takes_nothing_for_a_moment_gets_no_step_eithe
     std::printf("  a DK1's serial board takes no frame for 30 cycles while the arm moves: no step: PASS\n");
 }
 
+// The steps between the frames to one joint from the cycle `from` on: the step to the first
+// frame after `from` is counted from the last frame before it.
+std::vector<double> steps_from(int id, int from, int count) {
+    const std::vector<std::pair<int, double>> t = targets_by_cycle(id);
+    std::vector<double> out;
+    for (size_t k = 1; k < t.size() && static_cast<int>(out.size()) < count; ++k) {
+        if (t[k].first >= from) out.push_back(t[k].second - t[k - 1].second);
+    }
+    return out;
+}
+
+bool sent_in_cycle(int id, int cycle) {
+    for (const auto& c : targets_by_cycle(id)) {
+        if (c.first == cycle) return true;
+    }
+    return false;
+}
+
+void test_a_frame_or_two_the_adapter_does_not_take_cost_no_new_ramp() {
+    // With the acceleration guard on, a joint at its speed cap whose frame the adapter does
+    // not take: the motor holds its last target for that cycle. The next frame goes on one
+    // step from there at the speed the joint had. It does not start again from rest, which
+    // would make an arm whose board refuses a frame now and then jerky and slow. Both arms:
+    // a DK1 on its serial board, and an arm that names the careful settings (a YAM).
+    const int cut = 36, end = 120;
+    const double tol = 2.0 * kCount + 1e-9;
+    assert(kMissedCyclesBeforeRest == 5);   // 20 ms at 250 Hz, see control_loop.h
+    for (const bool careful : {false, true}) {
+        RtLoopConfig cfg = careful ? careful_arm() : dk1();
+        const std::array<double, 6> cap = cfg.max_pos_delta_per_cycle;
+        // Joint 1 is at its cap 4 cycles after the command, joint 4 of a DK1 (three times
+        // the cap) after 12: both before `cut`.
+        const double accel = cap[0] / 4.0;
+        cfg.max_accel_per_cycle2 = {accel, accel, accel, accel, accel, accel};
+        const auto move = [&](int c) {
+            if (c == 20) {
+                const double far[6] = {2.0, 0.5, 0.5, 1.5, 0.0, 0.0};   // joints 1 and 4 a long way
+                running_loop->command_joint_pos(far);
+            }
+        };
+
+        // One cycle without a frame, and up to the cycle before the limit.
+        for (const int missed : {1, 2, kMissedCyclesBeforeRest - 1}) {
+            fresh_motors();
+            const Outcome o = run(cfg, end, [&](int c) {
+                move(c);
+                if (c == cut) board::refuse_writes.store(true);
+                if (c == cut + missed) board::refuse_writes.store(false);
+            });
+            assert(o.started && !o.comm_loss && board::refused >= missed);
+            for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+            for (const int id : {1, 4}) {
+                const double full = cap[static_cast<size_t>(id - 1)];
+                for (int c = cut; c < cut + missed; ++c) assert(!sent_in_cycle(id, c));
+                assert(sent_in_cycle(id, cut - 1) && sent_in_cycle(id, cut + missed));
+                // At the cap before, and at the cap again with the first frame after.
+                const std::vector<double> before = steps_from(id, cut - 3, 3);
+                const std::vector<double> after = steps_from(id, cut + missed, 6);
+                assert(before.size() == 3 && after.size() == 6);
+                for (const double d : before) assert(std::fabs(d - full) <= tol);
+                for (const double d : after) assert(std::fabs(d - full) <= tol);
+            }
+        }
+
+        // The same while the joint still speeds up: the guard goes on from the speed of the
+        // last frame the motor got. The cycles without a frame do not count as speeding up.
+        for (const int missed : {1, kMissedCyclesBeforeRest - 1}) {
+            fresh_motors();
+            const Outcome o = run(cfg, end, [&](int c) {
+                move(c);
+                if (c == 21) board::refuse_writes.store(true);
+                if (c == 21 + missed) board::refuse_writes.store(false);
+            });
+            assert(o.started && !o.comm_loss);
+            for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+            const std::vector<double> first = steps_from(1, 20, 1);         // the first step of the move
+            const std::vector<double> next = steps_from(1, 21 + missed, 1);   // the one after the gap
+            assert(first.size() == 1 && next.size() == 1 && !sent_in_cycle(1, 21));
+            assert(std::fabs(first[0] - accel) <= tol);
+            assert(std::fabs(next[0] - 2.0 * accel) <= tol);
+        }
+
+        // A board that does not take a frame now and then: six single cycles, three apart.
+        // Every other step is at the cap, and the misses do not add up to a start from rest.
+        fresh_motors();
+        const Outcome n = run(cfg, end, [&](int c) {
+            move(c);
+            const bool miss = c >= cut && c < cut + 18 && (c - cut) % 3 == 0;
+            board::refuse_writes.store(miss);
+        });
+        assert(n.started && !n.comm_loss && board::refused >= 6);
+        for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+        const std::vector<double> now_and_then = steps_from(1, cut - 3, 3 + 12 + 6);
+        assert(now_and_then.size() == 21);
+        for (const double d : now_and_then) assert(std::fabs(d - cap[0]) <= tol);
+
+        // The write fails in the middle of one cycle: joints 1 to 3 got their frames, joints
+        // 4 to 6 did not. Joint 4 loses that one cycle and is at its speed again with the
+        // next frame, so it stays in step with joint 1, which never waited.
+        fresh_motors();
+        const Outcome h = run(cfg, end, [&](int c) {
+            move(c);
+            if (c == cut) board::refuse_from_motor.store(4);
+            if (c == cut + 1) board::refuse_from_motor.store(0);
+        });
+        assert(h.started && !h.comm_loss && board::refused >= 1);
+        for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+        assert(sent_in_cycle(1, cut) && !sent_in_cycle(4, cut) && sent_in_cycle(4, cut + 1));
+        for (const double d : steps_from(1, cut - 3, 10)) assert(std::fabs(d - cap[0]) <= tol);
+        const std::vector<double> four = steps_from(4, cut + 1, 6);
+        assert(four.size() == 6);
+        for (const double d : four) assert(std::fabs(d - cap[3]) <= tol);
+
+        // At the limit the joint has stopped: from rest, as after a longer gap.
+        fresh_motors();
+        const Outcome l = run(cfg, end, [&](int c) {
+            move(c);
+            if (c == cut) board::refuse_writes.store(true);
+            if (c == cut + kMissedCyclesBeforeRest) board::refuse_writes.store(false);
+        });
+        assert(l.started && !l.comm_loss);
+        for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+        assert_goes_on_from_rest(1, cut, cut + kMissedCyclesBeforeRest - 1, accel);
+        assert_goes_on_from_rest(4, cut, cut + kMissedCyclesBeforeRest - 1, accel);
+    }
+    std::printf("  a frame or two the adapter does not take: one cycle lost, no new ramp, from rest after %d: PASS\n",
+                kMissedCyclesBeforeRest);
+}
+
 void test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off() {
     fresh_motors();
     RtLoopConfig cfg = careful_arm();
@@ -770,6 +899,7 @@ int main() {
     test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again();
     test_an_adapter_that_takes_nothing_for_a_moment_gets_no_step_when_it_takes_frames_again();
     test_a_dk1_whose_serial_board_takes_nothing_for_a_moment_gets_no_step_either();
+    test_a_frame_or_two_the_adapter_does_not_take_cost_no_new_ramp();
     test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off();
     test_the_limit_must_leave_room_for_a_cycle();
     test_switch_off_frames_the_adapter_refused_are_sent_again();
