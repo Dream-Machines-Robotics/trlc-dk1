@@ -162,12 +162,16 @@ struct Outcome {
     size_t sent_before_stop = 0;
 };
 
+// The loop of the run that is going on, for a script that commands it.
+RtControlLoop* running_loop = nullptr;
+
 // Start, run to the end of cycle `cycles`, stop. `script` runs at the end of every cycle,
 // in the loop's thread.
 Outcome run(const RtLoopConfig& cfg, int cycles, const std::function<void(int)>& script = nullptr) {
     assert(cycles >= 12);   // a start waits for the first cycle after the ten of the warm-up
     Outcome o;
     RtControlLoop loop(cfg);
+    running_loop = &loop;
     std::atomic<bool> reached{false};
     vclock::at_cycle_end = [&](int c) {
         if (script) script(c);
@@ -194,6 +198,7 @@ Outcome run(const RtLoopConfig& cfg, int cycles, const std::function<void(int)>&
         loop.stop(2000);
     }
     vclock::at_cycle_end = nullptr;
+    running_loop = nullptr;
     return o;
 }
 
@@ -386,6 +391,55 @@ void test_one_motor_that_goes_silent_does_not_stop_the_commands() {
     std::printf("  one motor goes silent in a run: the others are commanded every cycle: PASS\n");
 }
 
+void test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again() {
+    // The operator moves joint 1 while the bus answers nothing for 20 cycles (80 ms, a loose
+    // plug): after 9 frames the loop sends no more commands, the motors hold their last
+    // target, and comm loss is far (50 cycles). Then the answers come. The first command
+    // after that must not ask for the 20 cycles of motion at once: it goes on one slew step
+    // from the last target a motor got, and so does every command after it.
+    const int cut = 30, end = 140;
+    const uint64_t quiet_ns = 20ULL * 4000000ULL;
+    const auto script = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 0.0, 0.0, 0.0};   // a long way for joint 1
+            running_loop->command_joint_pos(far);
+        }
+        // The answers to what is sent from now on come 80 ms late. Four cycles later the loop
+        // has stopped sending, and what it sends after the gap is answered at once again.
+        if (c == cut) board::reply_delay_ns = quiet_ns;
+        if (c == cut + 4) board::reply_delay_ns = 0;
+    };
+    fresh_motors();
+    const Outcome o = run(careful_arm(), end, script);
+    assert(o.started && !o.comm_loss);
+    // The gap is real: cycles without a command to joint 1, and a command a cycle after it.
+    int in_gap = 0, after = 0;
+    for (const auto& s : board::sent) {
+        if (!is_mit(s) || to_motor(s) != 1) continue;
+        if (s.cycle >= cut + 4 && s.cycle <= cut + 19) ++in_gap;
+        if (s.cycle >= cut + 25 && s.cycle < end) ++after;
+    }
+    assert(in_gap == 0 && after >= end - (cut + 25) - 1);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, kStep);
+    // And it is on its way at the slew rate, not held back: about a hundred steps.
+    const std::vector<double> t = targets(1);
+    assert(t.back() - t.front() >= 0.6);
+
+    // Without the limit (a DK1) every cycle sends, so there is no gap to come back from.
+    fresh_motors();
+    RtLoopConfig free_cfg = careful_arm();
+    free_cfg.unanswered_frame_limit = 0;
+    const Outcome f = run(free_cfg, end, script);
+    assert(f.started && !f.comm_loss);
+    int all = 0;
+    for (const auto& s : board::sent) {
+        if (is_mit(s) && to_motor(s) == 1 && s.cycle >= 11 && s.cycle < end) ++all;
+    }
+    assert(all == end - 11);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, kStep);
+    std::printf("  the bus silent for 20 cycles while the arm moves: no step when it answers again: PASS\n");
+}
+
 void test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off() {
     fresh_motors();
     RtLoopConfig cfg = careful_arm();
@@ -463,11 +517,23 @@ void test_a_gravity_model_that_does_not_load() {
     assert(has(o.refused, "No motor was switched on"));
     assert(board::sent.empty());
 
-    // An arm that does not ask for it (a DK1) warns and runs, as before.
+    // No model named is no model either.
     fresh_motors();
-    cfg.require_gravity_model = false;
+    cfg.model_path.clear();
     o = run(cfg, 40);
-    assert(o.started);
+    assert(!o.started && !o.invalid);
+    assert(has(o.refused, "the arm's gravity model could not be loaded (no model is named)"));
+    assert(board::sent.empty());
+
+    // An arm that does not ask for it (a DK1) warns and runs, as before, with a model that
+    // does not load and with none.
+    for (const char* path : {"/nonexistent/arm.xml", ""}) {
+        fresh_motors();
+        cfg.model_path = path;
+        cfg.require_gravity_model = false;
+        o = run(cfg, 40);
+        assert(o.started);
+    }
     std::printf("  a gravity model that does not load: refused where the arm needs it: PASS\n");
 }
 
@@ -508,6 +574,7 @@ int main() {
     test_one_silent_motor_never_fills_the_limit_and_the_others_are_switched_off();
     test_a_bus_that_goes_silent_gets_nine_more_frames_and_no_switch_off();
     test_one_motor_that_goes_silent_does_not_stop_the_commands();
+    test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again();
     test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off();
     test_the_limit_must_leave_room_for_a_cycle();
     test_switch_off_frames_the_adapter_refused_are_sent_again();

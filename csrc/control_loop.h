@@ -127,8 +127,8 @@ struct RtLoopConfig {
     // 0: no limit (a serial board takes any number of frames). Else at least 9: a cycle
     // sends seven frames, eight when it writes the gripper's control mode.
     int unanswered_frame_limit = 0;
-    // A start is refused when model_path is set and the model cannot be loaded. False: the
-    // loop warns and runs without gravity torques.
+    // A start is refused when the model cannot be loaded, also when model_path names none.
+    // False: the loop warns and runs without gravity torques.
     bool require_gravity_model = false;
     // gripper_open_pos: offset from the calibrated zero (hard stop) in the
     // close direction.  A small negative value backs off from the hard stop

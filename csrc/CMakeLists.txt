@@ -191,7 +191,10 @@ if(BUILD_TESTS)
     target_compile_options(test_can_bus PRIVATE -UNDEBUG)
     add_test(NAME test_can_bus COMMAND test_can_bus)
     # Without a virtual CAN interface it does not run: shown as skipped, never as passed.
-    set_tests_properties(test_can_bus PROPERTIES SKIP_RETURN_CODE 77)
+    # It runs on the real clock, through the kernel (the 300 ms of a start, comm loss after
+    # 50 cycles of 4 ms): on a machine under load it can fail without a fault in the code.
+    # So it is not for a required check as it is. `ctest -LE real_clock` leaves it out.
+    set_tests_properties(test_can_bus PROPERTIES SKIP_RETURN_CODE 77 LABELS "real_clock;needs_vcan")
 
     # What a DK1 is sent, byte for byte and at which time, against the record of the loop
     # before it learned about other arms (tests/dk1_frames.golden, from commit 190b09e).

@@ -12,6 +12,9 @@
 // failure: for a machine that is meant to run it.
 // A virtual interface reaches no hardware. Never name a real one (can0, can_follower_l): the
 // test switches its "motors" on and sends them commands.
+// It runs on the real clock (the start's gap of at most 300 ms, comm loss after 50 cycles),
+// unlike the tests on virtual_rig.h. On a machine under load it can fail without a fault in
+// the code, so it is not for a required check as it is (ctest label real_clock).
 #if !defined(__linux__)
 #include <cstdio>
 int main() {

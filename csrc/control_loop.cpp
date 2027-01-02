@@ -221,17 +221,23 @@ void RtControlLoop::start() {
 
     // Everything that can take long comes before the first motor is switched on: from
     // then on a motor with a CAN timeout waits for its first command (max_start_gap_ms).
-    if (!cfg_.model_path.empty()) {
-        if (!grav_comp_.load(cfg_.model_path, 6)) {
-            if (cfg_.require_gravity_model) {
-                // Without its gravity torques this arm sags under its own weight.
-                bus_->close_bounded(500);
-                throw std::runtime_error(
-                    "Motor initialization failed: the arm's gravity model could not be loaded (" +
-                    cfg_.model_path + "). No motor was switched on.");
-            }
-            std::fprintf(stderr, "%sWarning: gravity compensation disabled (failed to load model)\n", arm_prefix_.c_str());
+    if (cfg_.model_path.empty()) {
+        if (cfg_.require_gravity_model) {
+            // No model named is no model either.
+            bus_->close_bounded(500);
+            throw std::runtime_error(
+                "Motor initialization failed: the arm's gravity model could not be loaded (no model "
+                "is named). No motor was switched on.");
         }
+    } else if (!grav_comp_.load(cfg_.model_path, 6)) {
+        if (cfg_.require_gravity_model) {
+            // Without its gravity torques this arm sags under its own weight.
+            bus_->close_bounded(500);
+            throw std::runtime_error(
+                "Motor initialization failed: the arm's gravity model could not be loaded (" +
+                cfg_.model_path + "). No motor was switched on.");
+        }
+        std::fprintf(stderr, "%sWarning: gravity compensation disabled (failed to load model)\n", arm_prefix_.c_str());
     }
     if (cfg_.rt_use_mlockall) lock_memory_early();
     first_on_ns_ = 0;
@@ -1566,6 +1572,10 @@ void RtControlLoop::rt_thread_func() {
         // never further apart than that, so this changes nothing there (the tolerance is for
         // the rounding of that difference). Not in damping mode, whose target is the
         // joint's own position at zero stiffness.
+        // "The last one" is the last target a motor was sent. A cycle that sends no commands
+        // (tx_cycle false: the bus answered nothing for a moment) does not count, or the
+        // slew target would run on unseen and the first frame after the gap would ask for
+        // all of it in one step. From there the target comes back at the slew rate.
         for (size_t i = 0; i < 6; ++i) {
             const double max_delta = cfg_.max_pos_delta_per_cycle[i];
             if (max_delta > 0.0 && !safety_state_.damping_mode) {
@@ -1574,7 +1584,7 @@ void RtControlLoop::rt_thread_func() {
                     q_des[i] = q_sent_prev[i] + std::copysign(max_delta, d);
                 }
             }
-            q_sent_prev[i] = q_des[i];
+            if (tx_cycle) q_sent_prev[i] = q_des[i];
         }
 
         // Update health with safety state

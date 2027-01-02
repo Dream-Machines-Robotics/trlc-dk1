@@ -4,6 +4,8 @@
 // this program. Only standard data frames are exchanged.
 #include "motor_bus.h"
 
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -81,7 +83,13 @@ public:
         // rid of (no motor acknowledges them) are refused here after a handful instead of
         // piling up behind it.
         const int small = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) < 0) {
+            // Not a reason to refuse the start: the loop counts the frames without an answer
+            // itself (unanswered_frame_limit). Said here, at the open, never from write().
+            std::fprintf(stderr, "CAN interface %s: the send buffer could not be made small (%s), "
+                         "frames can pile up behind an adapter that does not send them\n",
+                         device.c_str(), std::strerror(errno));
+        }
         struct sockaddr_can addr = {};
         addr.can_family = AF_CAN;
         addr.can_ifindex = ifindex;

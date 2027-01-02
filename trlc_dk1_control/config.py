@@ -183,8 +183,8 @@ class DK1RobotConfig:
     # power): the loop never has more than this many frames out without any reply, and a
     # start is refused when its first frame gets no answer. 0: no limit. Else at least 9.
     unanswered_frame_limit: int = 0
-    # A start is refused when the gravity model (mjcf_path) cannot be loaded. False: the loop
-    # warns and runs without gravity torques.
+    # A start is refused when the gravity model (mjcf_path) cannot be loaded, also when none is
+    # named. False: the loop warns and runs without gravity torques.
     require_gravity_model: bool = False
     # After comm loss the loop sends the switch-off frames once. More than 0: when the
     # adapter refused one, they are sent again in the next cycle, this many times at most.
