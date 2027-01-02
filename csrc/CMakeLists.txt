@@ -137,6 +137,8 @@ if(BUILD_TESTS)
     target_link_libraries(test_latest PRIVATE Threads::Threads)
     target_compile_options(test_latest PRIVATE -UNDEBUG)
     add_test(NAME test_latest COMMAND test_latest)
+    # Its busy threads would take the processors from the tests that run on the real clock.
+    set_tests_properties(test_latest PROPERTIES RUN_SERIAL TRUE)
 
     add_executable(test_slew tests/test_slew.cpp)
     target_include_directories(test_slew PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

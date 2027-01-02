@@ -311,8 +311,9 @@ public:
     // as the reference T and asks every other sensor for its state at T.
     bool get_state_at(uint64_t ts_ns, TimedJointSnapshot& out) const;
 
-    // Health and error state (lock-free read, always whole: latest.h). loop_count is 0 only
-    // before the first cycle.
+    // Health and error state (lock-free read, always whole: latest.h). From start() to the
+    // first cycle it is empty: loop_count is 0. A state code of 0 means "off" only once that
+    // motor has answered, which takes some cycles of the warm-up.
     HealthState get_health() const;
 
     // Reset safety errors (damping mode, overcurrent, overspeed, comm loss).

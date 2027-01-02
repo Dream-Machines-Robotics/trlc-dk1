@@ -130,6 +130,9 @@ void RtControlLoop::start() {
     if (running_.load()) {
         throw std::runtime_error("RtControlLoop already running");
     }
+    // Nothing of the last run: until the first cycle a reader gets cycle 0, "no health yet".
+    health_rt_ = HealthState{};
+    health_.publish(health_rt_);
 
     // Validate configuration
     if (cfg_.loop_hz <= 0.0 || cfg_.loop_hz > 10000.0) {

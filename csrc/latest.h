@@ -45,12 +45,22 @@ public:
 
     // Any thread.
     T read() const {
+        return read([](size_t) {});
+    }
+
+    // For the tests: after_word(i) is called after word i was copied, to publish in the
+    // middle of a copy.
+    template <typename AfterWord>
+    T read(AfterWord&& after_word) const {
         std::array<uint64_t, WORDS> words;
         uint64_t n;
         do {
             n = newest_.load(std::memory_order_acquire);
             const Slot& slot = slots_[n % SLOTS];
-            for (size_t i = 0; i < WORDS; ++i) words[i] = slot[i].load(std::memory_order_relaxed);
+            for (size_t i = 0; i < WORDS; ++i) {
+                words[i] = slot[i].load(std::memory_order_relaxed);
+                after_word(i);
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             // The writer comes back to this slot once n + SLOTS - 1 is the newest.
         } while (newest_.load(std::memory_order_relaxed) - n >= SLOTS - 1);

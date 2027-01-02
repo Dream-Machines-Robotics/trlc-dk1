@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -61,6 +62,39 @@ static void test_default_until_published_then_the_newest() {
         assert(latest.read().n == n && whole(latest.read()));
     }
     std::printf("  default until published, then the newest: PASS\n");
+}
+
+// A reader that is overtaken in the middle of its copy, without threads: after one word of
+// the copy, whichever it is, `during` more values are published. The writer comes back to the
+// slot being copied with the 8th, so up to 6 leave the copy as it is, and from 7 on (the 8th
+// may be under way by then) the reader copies the newest instead.
+static void test_overtaken_during_a_copy() {
+    constexpr size_t WORDS = (sizeof(Value) + 7) / 8;
+    constexpr uint64_t KEPT = 6;
+    // start: the slot the copy is in, once around all eight.
+    for (uint64_t start = 1; start <= 8; ++start) {
+        for (size_t at = 0; at < WORDS; ++at) {
+            for (uint64_t during = 0; during <= 20; ++during) {
+                // overtaken: in how many copies in a row.
+                for (int overtaken = 1; overtaken <= 3; ++overtaken) {
+                    Latest<Value, 8> latest;
+                    uint64_t n = 100;
+                    for (uint64_t i = 0; i < start; ++i) latest.publish(value_of(++n));
+                    const uint64_t before = n;
+                    int copies = 0;
+                    const Value v = latest.read([&](size_t word) {
+                        if (word == 0) ++copies;
+                        if (word != at || copies > overtaken) return;
+                        for (uint64_t i = 0; i < during; ++i) latest.publish(value_of(++n));
+                    });
+                    assert(whole(v));
+                    assert(copies == (during <= KEPT ? 1 : overtaken + 1));
+                    assert(v.n == (during <= KEPT ? before : n));
+                }
+            }
+        }
+    }
+    std::printf("  overtaken in the middle of a copy: up to 6 values keep it, 7 or more copy again: PASS\n");
 }
 
 // The writer publishes without a pause, far faster than any loop.
@@ -182,15 +216,74 @@ static uint64_t bad_reads_of_a_running_loop(double hz, uint64_t cycles) {
     return all_bad;
 }
 
+// Motors in memory that call back whenever the loop's start opens their bus.
+class CallingBus : public FakeMotorBus {
+public:
+    CallingBus(std::shared_ptr<Shared> s, std::function<void()> on_open)
+        : FakeMotorBus(std::move(s)), on_open_(std::move(on_open)) {}
+    bool open(const std::string& device) override {
+        on_open_();
+        return FakeMotorBus::open(device);
+    }
+
+private:
+    std::function<void()> on_open_;
+};
+
+// A loop that is started again shows nothing of its last run, neither during the start nor
+// with its first cycles.
+static void test_a_restart_shows_nothing_of_the_last_run() {
+    auto s = dk1_motors();
+    RtLoopConfig cfg = dk1_config();
+    cfg.gripper_home_at_start = false;
+    RtControlLoop* self = nullptr;
+    std::vector<HealthState> at_open;
+    RtControlLoop loop(cfg, std::make_unique<CallingBus>(s, [&] { at_open.push_back(self->get_health()); }));
+    self = &loop;
+    loop.start();
+    while (loop.get_health().loop_count < 50) std::this_thread::yield();
+    {
+        // The bus dies: the run ends with a lost bus and motors that did not answer.
+        std::lock_guard<std::mutex> g(s->mu);
+        for (auto& m : s->motor) m.silent = true;
+    }
+    while (!loop.get_health().comm_loss) std::this_thread::yield();
+    assert(loop.stop());
+    const HealthState last = loop.get_health();
+    assert(last.comm_loss && last.loop_count >= 50);  // after the stop it still tells how the run ended
+    {
+        std::lock_guard<std::mutex> g(s->mu);
+        for (auto& m : s->motor) m.silent = false;
+    }
+    loop.start();
+    HealthState h = loop.get_health();
+    while (h.loop_count == 0) {
+        assert(!h.comm_loss && h.total_tx_frames == 0);
+        std::this_thread::yield();
+        h = loop.get_health();
+    }
+    assert(!h.comm_loss && h.total_rx_bytes < last.total_rx_bytes);
+    for (size_t i = 0; i < 7; ++i) assert(!h.motor_stale[i] && h.motor_last_seen_cycle[i] <= h.loop_count);
+    assert(loop.stop());
+    assert(at_open.size() == 2);
+    for (const HealthState& o : at_open) {
+        assert(o.loop_count == 0 && !o.comm_loss && o.total_rx_bytes == 0);
+        for (size_t i = 0; i < 7; ++i) assert(!o.motor_stale[i] && o.motor_state_code[i] == 0);
+    }
+    std::printf("  a restart shows nothing of the last run: PASS\n");
+}
+
 int main(int argc, char** argv) {
     // More cycles for a long run by hand: test_latest 250000
     const uint64_t cycles = argc > 1 ? std::stoull(argv[1]) : 20000;
     std::printf("latest value tests:\n");
 #ifdef HAS_LATEST
     test_default_until_published_then_the_newest();
+    test_overtaken_during_a_copy();
     test_no_torn_or_old_value<3>(300000);
     test_no_torn_or_old_value<8>(300000);
 #endif
+    test_a_restart_shows_nothing_of_the_last_run();
     assert(bad_reads_of_a_running_loop(250.0, cycles / 40) == 0);
     assert(bad_reads_of_a_running_loop(10000.0, cycles) == 0);
     std::printf("All latest value tests passed!\n");
