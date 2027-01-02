@@ -164,6 +164,9 @@ uint64_t reply_delay_ns = 0;
 uint64_t slow_switch_on_ns = 0;
 // An adapter that takes no frame: every write fails and nothing reaches a motor.
 std::atomic<bool> refuse_writes{false};
+// An adapter that stops in the middle of a cycle: it takes no frame to this motor or to one
+// after it (1 to 7). 0: it takes them all.
+std::atomic<int> refuse_from_motor{0};
 int refused = 0;
 
 // Seven motors as after power-up, nothing sent yet, for a second run in the same program.
@@ -175,6 +178,7 @@ void reset() {
     reply_delay_ns = 0;
     slow_switch_on_ns = 0;
     refuse_writes.store(false);
+    refuse_from_motor.store(0);
     refused = 0;
     vclock::cycle.store(-1);
 }
@@ -311,6 +315,13 @@ bool SerialPort::write(const uint8_t* buf, size_t n, int) {
     if (board::refuse_writes.load()) {
         ++board::refused;
         return false;
+    }
+    if (const int from = board::refuse_from_motor.load(); from > 0 && n == 30) {
+        const int to = static_cast<int>(buf[13]) | (static_cast<int>(buf[14]) << 8);
+        if (to >= from && to <= 7) {
+            ++board::refused;
+            return false;
+        }
     }
     board::on_write(buf, n);
     return true;

@@ -189,6 +189,12 @@ class DK1RobotConfig:
     # After comm loss the loop sends the switch-off frames once. More than 0: when the
     # adapter refused one, they are sent again in the next cycle, this many times at most.
     comm_loss_disable_retries: int = 0
+    # A joint whose command did not reach its motor in a cycle (the loop sent none into a bus
+    # that answers nothing, or the adapter refused the write) goes on from the last target
+    # the motor was sent, at the slew rate and with the acceleration guard from zero.
+    # False: its target runs on through such cycles and the first command that is written
+    # again asks for all of that way at once.
+    resume_from_last_sent: bool = False
 
 
 def DK1_DEFAULT_CONFIG(serial_port: str, mjcf_path: str = _DEFAULT_URDF) -> DK1RobotConfig:

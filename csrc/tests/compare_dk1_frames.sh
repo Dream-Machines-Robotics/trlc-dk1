@@ -6,9 +6,10 @@
 #
 # It builds tests/test_dk1_frames.cpp twice, once against the loop's sources of the base commit
 # and once against this tree, runs both on the virtual clock (tests/virtual_rig.h: no device,
-# no real time) and compares every frame and its send time. It also checks that the loop of
-# the base writes the checked-in record (tests/dk1_frames.golden) again, when the base is the
-# commit that record is from.
+# no real time) and compares every frame and its send time, and the same once more for a run
+# in which the board takes no frame for 30 cycles while the targets move. It also checks that
+# the loop of the base writes the checked-in record (tests/dk1_frames.golden) again, when the
+# base is the commit that record is from.
 #
 # Needs Linux on x86-64, g++, git, and MuJoCo's headers and library:
 #   MUJOCO_DIR   the folder of the mujoco Python package (with include/ and libmujoco.so.*).
@@ -57,11 +58,18 @@ build tree "$CSRC"
 for name in base tree; do
     "$OUT/$name" --dump "$OUT/$name.txt" >/dev/null 2>&1
     "$OUT/$name" --dump "$OUT/$name.again.txt" >/dev/null 2>&1
-    if ! cmp -s "$OUT/$name.txt" "$OUT/$name.again.txt"; then
+    "$OUT/$name" --dump "$OUT/$name.refused.txt" refused >/dev/null 2>&1
+    "$OUT/$name" --dump "$OUT/$name.refused.again.txt" refused >/dev/null 2>&1
+    if ! cmp -s "$OUT/$name.txt" "$OUT/$name.again.txt" \
+        || ! cmp -s "$OUT/$name.refused.txt" "$OUT/$name.refused.again.txt"; then
         echo "The loop of $name gave two different runs: the comparison means nothing." >&2
         exit 1
     fi
 done
+if cmp -s "$OUT/tree.txt" "$OUT/tree.refused.txt"; then
+    echo "The run with refused writes is the same as the one without: it compares nothing." >&2
+    exit 1
+fi
 
 if [ "$BASE" = "190b09e" ]; then
     "$OUT/base" --write "$OUT/golden" >/dev/null 2>&1
@@ -74,11 +82,17 @@ if [ "$BASE" = "190b09e" ]; then
 fi
 
 FRAMES="$(wc -l < "$OUT/tree.txt" | tr -d ' ')"
-if cmp -s "$OUT/base.txt" "$OUT/tree.txt"; then
+REFUSED_FRAMES="$(wc -l < "$OUT/tree.refused.txt" | tr -d ' ')"
+if cmp -s "$OUT/base.txt" "$OUT/tree.txt" && cmp -s "$OUT/base.refused.txt" "$OUT/tree.refused.txt"; then
     echo "SAME: all $FRAMES frames and their send times, this tree against the loop of $BASE."
+    echo "SAME: all $REFUSED_FRAMES frames of the run in which the board takes no frame for 30 cycles."
     exit 0
 fi
-echo "DIFFERENT: this tree against the loop of $BASE ($(wc -l < "$OUT/base.txt" | tr -d ' ') and $FRAMES frames)."
-echo "Each line: thread (M start and stop, L the loop), cycle, time in ns, the frame's bytes. First differences:"
-diff "$OUT/base.txt" "$OUT/tree.txt" | head -40
+for run in "" ".refused"; do
+    cmp -s "$OUT/base$run.txt" "$OUT/tree$run.txt" && continue
+    echo "DIFFERENT${run:+ (the run with refused writes)}: this tree against the loop of $BASE" \
+        "($(wc -l < "$OUT/base$run.txt" | tr -d ' ') and $(wc -l < "$OUT/tree$run.txt" | tr -d ' ') frames)."
+    echo "Each line: thread (M start and stop, L the loop), cycle, time in ns, the frame's bytes. First differences:"
+    diff "$OUT/base$run.txt" "$OUT/tree$run.txt" | head -40
+done
 exit 1

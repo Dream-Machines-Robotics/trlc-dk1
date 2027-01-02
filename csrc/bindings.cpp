@@ -86,6 +86,7 @@ NB_MODULE(_trlc_dk1_rt, m) {
         .def_rw("unanswered_frame_limit", &RtLoopConfig::unanswered_frame_limit)
         .def_rw("require_gravity_model", &RtLoopConfig::require_gravity_model)
         .def_rw("comm_loss_disable_retries", &RtLoopConfig::comm_loss_disable_retries)
+        .def_rw("resume_from_last_sent", &RtLoopConfig::resume_from_last_sent)
         .def_prop_rw("gravity_comp_joint_scale",
             [](const RtLoopConfig& c) {
                 return nb::ndarray<nb::numpy, const double, nb::shape<6>>(

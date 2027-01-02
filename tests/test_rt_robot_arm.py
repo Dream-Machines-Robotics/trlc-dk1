@@ -31,6 +31,7 @@ ARM_FIELDS = (
     "unanswered_frame_limit",
     "require_gravity_model",
     "comm_loss_disable_retries",
+    "resume_from_last_sent",
     "gravity_comp_joint_scale",
 )
 
@@ -107,12 +108,14 @@ def test_a_described_arm_reaches_the_loop(monkeypatch):
             unanswered_frame_limit=9,
             require_gravity_model=True,
             comm_loss_disable_retries=25,
+            resume_from_last_sent=True,
         )
     )
     cfg = robot._rt_cfg.set
     assert cfg["keep_on_after_failed_start"] is True
     assert cfg["start_limit_slack"] == 0.1 and cfg["unanswered_frame_limit"] == 9
     assert cfg["require_gravity_model"] is True and cfg["comm_loss_disable_retries"] == 25
+    assert cfg["resume_from_last_sent"] is True
     assert cfg["serial_port"] == "can_follower_l" and cfg["transport"] == "socketcan"
     assert cfg["open_settle_ms"] == 0 and cfg["limit_buffer"] == 0.0
     assert cfg["write_joint_mode_on_start"] is False and cfg["gripper_home_at_start"] is False
@@ -170,9 +173,11 @@ def test_the_real_extension_takes_every_field():
     assert dk1.gripper_mode_on_stop == 0 and not dk1.clear_errors_on_start and dk1.open_settle_ms == 500
     assert not dk1.keep_on_after_failed_start and not dk1.gripper_mit_at_start
     # No start check of the joints' ranges, no frame count, no second try of the switch-off
-    # frames, and a gravity model that does not load is a warning: as before.
+    # frames, a gravity model that does not load is a warning, and a target counts as sent
+    # whether the adapter took it or not: as before.
     assert dk1.start_limit_slack < 0 and dk1.unanswered_frame_limit == 0
     assert not dk1.require_gravity_model and dk1.comm_loss_disable_retries == 0
+    assert not dk1.resume_from_last_sent
 
 
 class _Loop:

@@ -13,6 +13,8 @@
 //
 //   test_dk1_frames <golden>            compare (the test)
 //   test_dk1_frames --dump <file>       write every frame as text, for a diff of two builds
+//   test_dk1_frames --dump <file> refused   the same run with a board that takes no frame for
+//                                       30 cycles while the targets move (compare_dk1_frames.sh)
 //   test_dk1_frames --write <golden>    write the golden record (only from the old loop)
 //
 // Linux only: the clock functions of a program cannot be replaced this way elsewhere. The
@@ -53,7 +55,9 @@ static double tri(int k, int period) {
     return static_cast<double>(p < half ? p : period - p) / static_cast<double>(half);
 }
 
-static std::vector<std::string> run() {
+// refused: the board takes no frame from cycle 100 to 129, in the middle of the stream of
+// targets (under the 50 cycles of comm loss). Not part of the golden record.
+static std::vector<std::string> run(bool refused = false) {
     vclock::main_thread = pthread_self();
     for (int id = 1; id <= 3; ++id) {
         board::motor[id].dq_max = 8.0f;
@@ -93,6 +97,8 @@ static std::vector<std::string> run() {
             loop.command_joint_pos(q);
             loop.command_gripper(0.6 * static_cast<double>(k) / static_cast<double>(kStreamTo - kStreamFrom));
         }
+        if (refused && c == 100) board::refuse_writes.store(true);
+        if (refused && c == 130) board::refuse_writes.store(false);
         if (c == kStreamTo) {   // close fully, on a part
             board::motor[7].blocked = true;
             board::motor[7].block_at = board::motor[7].pos - 0.5f;
@@ -161,7 +167,8 @@ static std::vector<std::string> record_of(const std::vector<std::string>& frames
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
-    const std::vector<std::string> frames = run();
+    const bool refused = mode == "--dump" && argc > 3 && std::string(argv[3]) == "refused";
+    const std::vector<std::string> frames = run(refused);
     if (mode == "--dump" && argc > 2) {
         std::ofstream f(argv[2]);
         for (const auto& l : frames) f << l << "\n";

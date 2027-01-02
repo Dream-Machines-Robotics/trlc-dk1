@@ -20,8 +20,10 @@ int main() {
 }
 #else
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 #include "virtual_rig.h"
 
@@ -77,6 +79,7 @@ RtLoopConfig careful_arm() {
     cfg.start_limit_slack = 0.1;
     cfg.unanswered_frame_limit = kLimit;
     cfg.comm_loss_disable_retries = 25;
+    cfg.resume_from_last_sent = true;
     return cfg;
 }
 
@@ -132,6 +135,39 @@ void assert_no_step(int id, double measured, double step) {
     const double tol = 2.0 * kCount + 1e-9;
     assert(std::fabs(t[0] - measured) <= step + tol);
     for (size_t k = 1; k < t.size(); ++k) assert(std::fabs(t[k] - t[k - 1]) <= step + tol);
+}
+
+// The same angles with the cycle each frame was sent in.
+std::vector<std::pair<int, double>> targets_by_cycle(int id) {
+    std::vector<std::pair<int, double>> out;
+    for (const auto& s : board::sent) {
+        if (!is_mit(s) || to_motor(s) != id) continue;
+        const uint16_t q = static_cast<uint16_t>((s.data[0] << 8) | s.data[1]);
+        out.emplace_back(s.cycle, uint_to_float(q, -12.5f, 12.5f, 16));
+    }
+    return out;
+}
+
+// A joint got no command in the cycles `from` to `to`. The first one after that asks for no
+// more than the acceleration guard allows from rest, and the speed then grows no faster than
+// the guard allows. Two counts of rounding, as each of the three angles of a change of speed
+// is rounded.
+void assert_goes_on_from_rest(int id, int from, int to, double accel) {
+    const std::vector<std::pair<int, double>> t = targets_by_cycle(id);
+    const double tol = 2.0 * kCount + 1e-9;
+    size_t first = 0;
+    for (size_t k = 0; k < t.size(); ++k) {
+        assert(t[k].first < from || t[k].first > to);
+        if (first == 0 && t[k].first > to) first = k;
+    }
+    assert(first >= 2 && first + 8 < t.size());
+    assert(t[first - 1].first < from);
+    assert(std::fabs(t[first - 1].second - t[first - 2].second) > accel + tol);   // it was moving
+    assert(std::fabs(t[first].second - t[first - 1].second) <= accel + tol);
+    for (size_t k = first + 1; k < first + 8; ++k) {
+        const double before = std::fabs(t[k - 1].second - t[k - 2].second);
+        assert(std::fabs(t[k].second - t[k - 1].second) <= before + accel + tol);
+    }
 }
 
 // The longest run of frames in a row that no motor answered, and the frames in all.
@@ -440,6 +476,87 @@ void test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again()
     std::printf("  the bus silent for 20 cycles while the arm moves: no step when it answers again: PASS\n");
 }
 
+void test_an_adapter_that_takes_nothing_for_a_moment_gets_no_step_when_it_takes_frames_again() {
+    // The operator moves joint 1 while the adapter takes no frame for 30 cycles (120 ms, a CAN
+    // interface that is down for a moment, comm loss would be at 50). The motors got nothing
+    // in that time and hold their last target. The first command that is written again must
+    // not ask for the 30 cycles of motion at once: it goes on from the last target a motor
+    // was sent, at the slew rate, and the acceleration guard starts from rest.
+    const int cut = 30, back = 60, end = 170;
+    const double accel = 0.002;   // four cycles to the full slew rate
+    const auto script = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 0.0, 0.0, 0.0};   // a long way for joint 1
+            running_loop->command_joint_pos(far);
+        }
+        // The script runs before the cycle of its number sends: nothing in cut to back - 1.
+        if (c == cut) board::refuse_writes.store(true);
+        if (c == back) board::refuse_writes.store(false);
+    };
+    fresh_motors();
+    RtLoopConfig cfg = careful_arm();
+    cfg.max_accel_per_cycle2 = {accel, accel, accel, accel, accel, accel};
+    Outcome o = run(cfg, end, script);
+    assert(o.started && !o.comm_loss);
+    assert(board::refused >= back - cut);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, kStep);
+    assert_goes_on_from_rest(1, cut, back - 1, accel);
+    std::vector<double> t = targets(1);
+    assert(t.back() - t.front() >= 0.6);   // on its way again, not held back
+
+    // The same for a bus that answers nothing for a moment: the cycles that send no commands.
+    const auto quiet = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 0.0, 0.0, 0.0};
+            running_loop->command_joint_pos(far);
+        }
+        if (c == cut) board::reply_delay_ns = 20ULL * 4000000ULL;
+        if (c == cut + 4) board::reply_delay_ns = 0;
+    };
+    fresh_motors();
+    o = run(cfg, end, quiet);
+    assert(o.started && !o.comm_loss);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, kStep);
+    assert_goes_on_from_rest(1, cut + 4, cut + 19, accel);
+
+    // An adapter that stops in the middle of a cycle: joints 1 to 3 get their commands and
+    // move on, joint 4 gets none and goes on from its last one afterwards.
+    const auto half = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 1.0, 0.0, 0.0};
+            running_loop->command_joint_pos(far);
+        }
+        if (c == cut) board::refuse_from_motor.store(4);
+        if (c == back) board::refuse_from_motor.store(0);
+    };
+    fresh_motors();
+    o = run(cfg, end, half);
+    assert(o.started && !o.comm_loss);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, kStep);
+    assert_goes_on_from_rest(4, cut, back - 1, accel);
+    int to_joint_1 = 0;
+    double at_cut = 0.0, at_back = 0.0;
+    for (const auto& c : targets_by_cycle(1)) {
+        if (c.first >= cut && c.first < back) ++to_joint_1;
+        if (c.first == cut) at_cut = c.second;
+        if (c.first == back - 1) at_back = c.second;
+    }
+    assert(to_joint_1 == back - cut);
+    assert(at_back - at_cut >= (back - cut - 2) * kStep);   // joint 1 never waited
+
+    // An arm that does not ask for this (a DK1): its target runs on while nothing is
+    // written, and the first command after it asks for that way at once, as before.
+    fresh_motors();
+    cfg.resume_from_last_sent = false;
+    o = run(cfg, end, script);
+    assert(o.started && !o.comm_loss);
+    double biggest = 0.0;
+    t = targets(1);
+    for (size_t k = 1; k < t.size(); ++k) biggest = std::max(biggest, std::fabs(t[k] - t[k - 1]));
+    assert(biggest >= 20 * kStep);
+    std::printf("  the adapter takes no frame for 30 cycles while the arm moves: on from the last target sent: PASS\n");
+}
+
 void test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off() {
     fresh_motors();
     RtLoopConfig cfg = careful_arm();
@@ -575,6 +692,7 @@ int main() {
     test_a_bus_that_goes_silent_gets_nine_more_frames_and_no_switch_off();
     test_one_motor_that_goes_silent_does_not_stop_the_commands();
     test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again();
+    test_an_adapter_that_takes_nothing_for_a_moment_gets_no_step_when_it_takes_frames_again();
     test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off();
     test_the_limit_must_leave_room_for_a_cycle();
     test_switch_off_frames_the_adapter_refused_are_sent_again();

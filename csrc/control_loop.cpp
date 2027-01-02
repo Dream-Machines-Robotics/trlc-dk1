@@ -1572,10 +1572,8 @@ void RtControlLoop::rt_thread_func() {
         // never further apart than that, so this changes nothing there (the tolerance is for
         // the rounding of that difference). Not in damping mode, whose target is the
         // joint's own position at zero stiffness.
-        // "The last one" is the last target a motor was sent. A cycle that sends no commands
-        // (tx_cycle false: the bus answered nothing for a moment) does not count, or the
-        // slew target would run on unseen and the first frame after the gap would ask for
-        // all of it in one step. From there the target comes back at the slew rate.
+        // "The last one" is the last target a motor was sent, see step 10b for the cycles
+        // in which a joint's command does not reach its motor.
         for (size_t i = 0; i < 6; ++i) {
             const double max_delta = cfg_.max_pos_delta_per_cycle[i];
             if (max_delta > 0.0 && !safety_state_.damping_mode) {
@@ -1584,7 +1582,6 @@ void RtControlLoop::rt_thread_func() {
                     q_des[i] = q_sent_prev[i] + std::copysign(max_delta, d);
                 }
             }
-            if (tx_cycle) q_sent_prev[i] = q_des[i];
         }
 
         // Update health with safety state
@@ -1604,6 +1601,7 @@ void RtControlLoop::rt_thread_func() {
 
         // 10. Send commands — gated by comm error state
         double gripper_q_sent = std::numeric_limits<double>::quiet_NaN();
+        std::array<bool, 6> target_written = {};   // this cycle's target reached the adapter
         if (health_rt_.comm_loss) {
             if (cfg_.comm_loss_action == CommLossAction::DISABLE && !comm_error_disable_sent) {
                 // Send disable frames ONCE when first entering error state. Into a bus
@@ -1656,7 +1654,7 @@ void RtControlLoop::rt_thread_func() {
                                0.0f,
                                static_cast<float>(tau_ff[i]),
                                lim[i]);
-                send_frame(tx_frame, cycle_tx_failed);
+                target_written[i] = send_frame(tx_frame, cycle_tx_failed);
             }
 
             if (cfg_.motors.size() >= 7) {
@@ -1722,6 +1720,25 @@ void RtControlLoop::rt_thread_func() {
         }
 
         account_tx();
+
+        // 10b. The last target each joint's motor was sent, which the next cycle's step is
+        // counted from (step 9).
+        // resume_from_last_sent: a joint whose command was not written this cycle (no
+        // commands into a bus that answers nothing, or the adapter refused the write) keeps
+        // its last one, and its slew target waits there with the acceleration guard at
+        // zero. Else the slew target would run on unseen: the first command after the gap
+        // would ask for all of that way in one step, or, cut to one step, start at the full
+        // slew rate without the guard.
+        // Without it the target counts as sent in every cycle that sends commands, whether
+        // the adapter took the frame or not.
+        for (size_t i = 0; i < 6; ++i) {
+            if (target_written[i] || (!cfg_.resume_from_last_sent && tx_cycle)) {
+                q_sent_prev[i] = q_des[i];
+            } else if (cfg_.resume_from_last_sent) {
+                slew_target_[i] = q_sent_prev[i];
+                slew_step_prev_[i] = 0.0;
+            }
+        }
 
         // 11. Record perf
         uint64_t t1 = now_ns();

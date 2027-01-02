@@ -158,6 +158,13 @@ struct RtLoopConfig {
     // is never limited (no overshoot) — see slew.h. 0.0 disables (default).
     std::array<double, 6> max_accel_per_cycle2 = {};
 
+    // What a joint's target does in a cycle whose command did not reach its motor: a cycle
+    // that sends no commands (unanswered_frame_limit) or a write the adapter refused.
+    // True: the target waits at the last one the motor was sent, and goes on from there at
+    // the slew rate, the acceleration guard from zero. False: it runs on unseen, and the
+    // first command that is written again asks for all of that way at once.
+    bool resume_from_last_sent = false;
+
     // Communication loss detection
     int max_consecutive_empty_cycles = 50;  // 50 cycles = 200ms at 250Hz
     // TX side of the same watchdog. A frame write that cannot complete within
