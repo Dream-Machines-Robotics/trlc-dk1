@@ -39,7 +39,7 @@ DEFAULT_MOTORS = _DEFAULT_MOTORS = [
 
 # The version of what this file and the compiled loop (csrc/bindings.cpp) agree on: fields,
 # calls and what they mean. Raise both together whenever one side would misread the other.
-LOOP_API = 2
+LOOP_API = 3
 
 
 def extension_loop_api() -> int | None:
@@ -154,7 +154,6 @@ class DK1RobotRT:
             ("unanswered_frame_limit", int(config.unanswered_frame_limit), 0),
             ("require_gravity_model", bool(config.require_gravity_model), False),
             ("comm_loss_disable_retries", int(config.comm_loss_disable_retries), 0),
-            ("resume_from_last_sent", bool(config.resume_from_last_sent), False),
         ):
             if value != dk1:
                 self._set_capability(rt_cfg, name, value)

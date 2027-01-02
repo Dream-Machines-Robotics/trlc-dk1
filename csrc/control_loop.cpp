@@ -1722,19 +1722,16 @@ void RtControlLoop::rt_thread_func() {
         account_tx();
 
         // 10b. The last target each joint's motor was sent, which the next cycle's step is
-        // counted from (step 9).
-        // resume_from_last_sent: a joint whose command was not written this cycle (no
-        // commands into a bus that answers nothing, or the adapter refused the write) keeps
-        // its last one, and its slew target waits there with the acceleration guard at
-        // zero. Else the slew target would run on unseen: the first command after the gap
-        // would ask for all of that way in one step, or, cut to one step, start at the full
-        // slew rate without the guard.
-        // Without it the target counts as sent in every cycle that sends commands, whether
-        // the adapter took the frame or not.
+        // counted from (step 9). On every arm and bus: a joint whose command was not written
+        // this cycle (the adapter refused the write, no commands into a bus that answers
+        // nothing, comm loss) keeps its last one, and its slew target waits there with the
+        // acceleration guard at zero. Else the slew target would run on unseen: the first
+        // command after the gap would ask for all of that way in one step, or, cut to one
+        // step, start at the full slew rate without the guard.
         for (size_t i = 0; i < 6; ++i) {
-            if (target_written[i] || (!cfg_.resume_from_last_sent && tx_cycle)) {
+            if (target_written[i]) {
                 q_sent_prev[i] = q_des[i];
-            } else if (cfg_.resume_from_last_sent) {
+            } else {
                 slew_target_[i] = q_sent_prev[i];
                 slew_step_prev_[i] = 0.0;
             }

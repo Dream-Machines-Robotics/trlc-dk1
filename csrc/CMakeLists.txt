@@ -213,6 +213,15 @@ if(BUILD_TESTS)
         target_compile_options(test_dk1_frames PRIVATE -UNDEBUG)
         add_test(NAME test_dk1_frames
             COMMAND test_dk1_frames ${CMAKE_CURRENT_SOURCE_DIR}/tests/dk1_frames.golden)
+        # The same through faults (refused writes in the warm-up, damping mode, comm loss
+        # after 50 cycles without a write, error resets), also against 190b09e.
+        add_test(NAME test_dk1_frames_faults
+            COMMAND test_dk1_frames ${CMAKE_CURRENT_SOURCE_DIR}/tests/dk1_frames_faults.golden faults)
+        # A board that takes no frame for 30 cycles: here a DK1 is sent other frames than
+        # from 190b09e on purpose (it goes on from the last target sent), so the record is
+        # this loop's own and the test also checks that no joint gets a step over its cap.
+        add_test(NAME test_dk1_frames_refused
+            COMMAND test_dk1_frames ${CMAKE_CURRENT_SOURCE_DIR}/tests/dk1_frames_refused.golden refused)
 
         # From switching the motors on to the loop's first command, on the same virtual
         # clock: the waits of the start, and the refusal when they were too long.

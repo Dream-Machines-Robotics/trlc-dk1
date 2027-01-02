@@ -79,7 +79,6 @@ RtLoopConfig careful_arm() {
     cfg.start_limit_slack = 0.1;
     cfg.unanswered_frame_limit = kLimit;
     cfg.comm_loss_disable_retries = 25;
-    cfg.resume_from_last_sent = true;
     return cfg;
 }
 
@@ -544,17 +543,94 @@ void test_an_adapter_that_takes_nothing_for_a_moment_gets_no_step_when_it_takes_
     assert(to_joint_1 == back - cut);
     assert(at_back - at_cut >= (back - cut - 2) * kStep);   // joint 1 never waited
 
-    // An arm that does not ask for this (a DK1): its target runs on while nothing is
-    // written, and the first command after it asks for that way at once, as before.
+    std::printf("  the adapter takes no frame for 30 cycles while the arm moves: on from the last target sent: PASS\n");
+}
+
+void test_a_dk1_whose_serial_board_takes_nothing_for_a_moment_gets_no_step_either() {
+    // The same for a DK1. Its serial board refuses a write it cannot take in 500
+    // microseconds, and the loop then leaves out the rest of that cycle's frames. While that
+    // lasts (here 30 cycles, comm loss would be at 50) the target used to run on, and the
+    // first frame the board took again asked for all of that way at once: 0.6 rad for a
+    // joint at its cap of 0.02 rad a cycle. Now it goes on from the last target sent.
+    const int cut = 30, back = 60, end = 170;
+    const auto script = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 0.0, 0.0, 0.0};
+            running_loop->command_joint_pos(far);
+        }
+        if (c == cut) board::refuse_writes.store(true);
+        if (c == back) board::refuse_writes.store(false);
+    };
     fresh_motors();
-    cfg.resume_from_last_sent = false;
+    RtLoopConfig cfg = dk1();
+    const std::array<double, 6> cap = cfg.max_pos_delta_per_cycle;   // 0.02 and 0.06 rad a cycle
+    Outcome o = run(cfg, end, script);
+    assert(o.started && !o.comm_loss);
+    assert(board::refused >= back - cut);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+    std::vector<std::pair<int, double>> by_cycle = targets_by_cycle(1);
+    for (const auto& c : by_cycle) assert(c.first < cut || c.first >= back);   // nothing in the gap
+    assert(by_cycle.back().second - by_cycle.front().second >= 1.5);          // and on its way again
+
+    // With its acceleration guard, as a DK1 runs: from rest.
+    const double accel = 0.002;
+    fresh_motors();
+    cfg.max_accel_per_cycle2 = {accel, accel, accel, accel, accel, accel};
     o = run(cfg, end, script);
     assert(o.started && !o.comm_loss);
-    double biggest = 0.0;
-    t = targets(1);
-    for (size_t k = 1; k < t.size(); ++k) biggest = std::max(biggest, std::fabs(t[k] - t[k - 1]));
-    assert(biggest >= 20 * kStep);
-    std::printf("  the adapter takes no frame for 30 cycles while the arm moves: on from the last target sent: PASS\n");
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+    assert_goes_on_from_rest(1, cut, back - 1, accel);
+
+    // The board stops in the middle of a cycle: joints 1 to 3 go on, joint 4 waits.
+    const auto half = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 1.5, 0.0, 0.0};
+            running_loop->command_joint_pos(far);
+        }
+        if (c == cut) board::refuse_from_motor.store(4);
+        if (c == back) board::refuse_from_motor.store(0);
+    };
+    fresh_motors();
+    o = run(cfg, end, half);
+    assert(o.started && !o.comm_loss);
+    for (int id = 1; id <= 6; ++id) assert_no_step(id, 0.1, cap[static_cast<size_t>(id - 1)]);
+    assert_goes_on_from_rest(4, cut, back - 1, accel);
+    int to_joint_1 = 0;
+    for (const auto& c : targets_by_cycle(1)) {
+        if (c.first >= cut && c.first < back) ++to_joint_1;
+    }
+    assert(to_joint_1 == back - cut);
+
+    // No frame for longer than the 50 cycles: comm loss as before. After the operator's
+    // error reset the arm goes on from where it stands, as before.
+    const auto long_gap = [&](int c) {
+        if (c == 20) {
+            const double far[6] = {2.0, 0.5, 0.5, 0.0, 0.0, 0.0};
+            running_loop->command_joint_pos(far);
+        }
+        if (c == cut) board::refuse_writes.store(true);
+        if (c == cut + 60) board::refuse_writes.store(false);
+        if (c == cut + 70) running_loop->reset_errors(0);
+    };
+    fresh_motors();
+    bool lost = false;
+    o = run(cfg, end, [&](int c) {
+        long_gap(c);
+        if (c == cut + 65) lost = running_loop->get_health().comm_loss;
+    });
+    assert(o.started && lost && !o.comm_loss);
+    by_cycle = targets_by_cycle(1);
+    size_t first = 0;
+    for (size_t k = 0; k < by_cycle.size(); ++k) {
+        assert(by_cycle[k].first < cut || by_cycle[k].first >= cut + 70);
+        if (first == 0 && by_cycle[k].first >= cut + 70) first = k;
+    }
+    assert(first > 0 && first + 8 < by_cycle.size());
+    for (size_t k = first + 1; k < by_cycle.size(); ++k) {
+        assert(std::fabs(by_cycle[k].second - by_cycle[k - 1].second) <= cap[0] + 2.0 * kCount + 1e-9);
+    }
+    assert(by_cycle.back().second - by_cycle[first].second >= 1.0);
+    std::printf("  a DK1's serial board takes no frame for 30 cycles while the arm moves: no step: PASS\n");
 }
 
 void test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off() {
@@ -693,6 +769,7 @@ int main() {
     test_one_motor_that_goes_silent_does_not_stop_the_commands();
     test_a_bus_that_is_silent_for_a_moment_gets_no_step_when_it_answers_again();
     test_an_adapter_that_takes_nothing_for_a_moment_gets_no_step_when_it_takes_frames_again();
+    test_a_dk1_whose_serial_board_takes_nothing_for_a_moment_gets_no_step_either();
     test_a_healthy_run_sends_every_cycle_and_its_stop_switches_off();
     test_the_limit_must_leave_room_for_a_cycle();
     test_switch_off_frames_the_adapter_refused_are_sent_again();

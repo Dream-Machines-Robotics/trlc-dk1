@@ -16,7 +16,7 @@ NB_MODULE(_trlc_dk1_rt, m) {
     m.doc() = "TRLC-DK1 real-time control loop (C++ with nanobind)";
     // The version of what this extension and trlc_dk1_control/rt_robot.py agree on. The
     // Python side refuses to start on another number: raise both together (LOOP_API there).
-    m.attr("LOOP_API") = 2;
+    m.attr("LOOP_API") = 3;
 
     // MotorType enum
     nb::enum_<MotorType>(m, "MotorType")
@@ -86,7 +86,6 @@ NB_MODULE(_trlc_dk1_rt, m) {
         .def_rw("unanswered_frame_limit", &RtLoopConfig::unanswered_frame_limit)
         .def_rw("require_gravity_model", &RtLoopConfig::require_gravity_model)
         .def_rw("comm_loss_disable_retries", &RtLoopConfig::comm_loss_disable_retries)
-        .def_rw("resume_from_last_sent", &RtLoopConfig::resume_from_last_sent)
         .def_prop_rw("gravity_comp_joint_scale",
             [](const RtLoopConfig& c) {
                 return nb::ndarray<nb::numpy, const double, nb::shape<6>>(

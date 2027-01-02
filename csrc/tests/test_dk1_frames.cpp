@@ -6,16 +6,28 @@
 // motors and compares every frame and its send time with dk1_frames.golden, which was
 // written by the loop of commit 190b09e, before the loop learned about other arms.
 //
+// Two more runs of the same script, each with its own record:
+//  - faults (dk1_frames_faults.golden, also from 190b09e): writes the board refuses during
+//    the warm-up, a speed fault that puts the arm in damping mode, an error reset, a board
+//    that takes no frame for 60 cycles (comm loss after 50), a second error reset.
+//  - refused (dk1_frames_refused.golden): the board takes no frame for 30 cycles while the
+//    targets move, under the 50 cycles of comm loss. Here a DK1 is sent other frames than
+//    from 190b09e, on purpose: that loop asked each joint for all the way its target had
+//    moved meanwhile in one step, and the loop now goes on from the last target the motor
+//    was sent ("lets do this for both", Aurel Arnold, 2.1.2027). So this record is written
+//    by the loop that got the rule, and the test also checks the rule itself: no joint is
+//    asked for more than its speed cap in a cycle.
+//
 // To make that exact, nothing here runs on real time or on a real device (virtual_rig.h),
 // and the script runs inside the loop thread's cycle sleep, so a target always arrives at
 // the same point of the same cycle. This file and virtual_rig.h use only what the loop had
 // at 190b09e, so the same source builds against both.
 //
-//   test_dk1_frames <golden>            compare (the test)
-//   test_dk1_frames --dump <file>       write every frame as text, for a diff of two builds
-//   test_dk1_frames --dump <file> refused   the same run with a board that takes no frame for
-//                                       30 cycles while the targets move (compare_dk1_frames.sh)
-//   test_dk1_frames --write <golden>    write the golden record (only from the old loop)
+//   test_dk1_frames <golden> [run]           compare (the test). run: faults or refused
+//   test_dk1_frames --dump <file> [run]      write every frame as text, for a diff of two
+//                                            builds (compare_dk1_frames.sh)
+//   test_dk1_frames --write <golden> [run]   write the record (the first two only from the
+//                                            loop of 190b09e)
 //
 // Linux only: the clock functions of a program cannot be replaced this way elsewhere. The
 // gravity torques come from MuJoCo, so the golden record holds for the machine type it was
@@ -55,9 +67,12 @@ static double tri(int k, int period) {
     return static_cast<double>(p < half ? p : period - p) / static_cast<double>(half);
 }
 
-// refused: the board takes no frame from cycle 100 to 129, in the middle of the stream of
-// targets (under the 50 cycles of comm loss). Not part of the golden record.
-static std::vector<std::string> run(bool refused = false) {
+enum class Run { kPlain, kFaults, kRefused };
+
+static constexpr int kStreamFrom = 40, kStreamTo = 240, kSilentAt = 300, kAllSilentAt = 420, kEnd = 520;
+static constexpr int kRefusedFrom = 100, kRefusedTo = 130;   // the run "refused"
+
+static std::vector<std::string> run(Run which) {
     vclock::main_thread = pthread_self();
     for (int id = 1; id <= 3; ++id) {
         board::motor[id].dq_max = 8.0f;
@@ -86,7 +101,6 @@ static std::vector<std::string> run(bool refused = false) {
     bool done = false;
     RtControlLoop loop(cfg);
 
-    static constexpr int kStreamFrom = 40, kStreamTo = 240, kSilentAt = 300, kAllSilentAt = 420, kEnd = 520;
     vclock::at_cycle_end = [&](int c) {
         if (c >= kStreamFrom && c < kStreamTo) {   // a stream of targets, one per cycle
             const int k = c - kStreamFrom;
@@ -97,8 +111,26 @@ static std::vector<std::string> run(bool refused = false) {
             loop.command_joint_pos(q);
             loop.command_gripper(0.6 * static_cast<double>(k) / static_cast<double>(kStreamTo - kStreamFrom));
         }
-        if (refused && c == 100) board::refuse_writes.store(true);
-        if (refused && c == 130) board::refuse_writes.store(false);
+        if (which == Run::kRefused) {
+            // No frame from cycle 100 to 129, in the middle of the stream of targets.
+            if (c == kRefusedFrom) board::refuse_writes.store(true);
+            if (c == kRefusedTo) board::refuse_writes.store(false);
+        }
+        if (which == Run::kFaults) {
+            // The board refuses the warm-up's reads for three cycles.
+            if (c == 3) board::refuse_writes.store(true);
+            if (c == 6) board::refuse_writes.store(false);
+            // Joint 4 reports six times its speed (24 rad/s where 15 are allowed): damping
+            // mode after five cycles. The operator resets the error.
+            if (c == 60) board::motor[4].dq_max = 5.0f;
+            if (c == 75) board::motor[4].dq_max = 30.0f;
+            if (c == 85) loop.reset_errors(0);
+            // No frame for 60 cycles: comm loss after 50, the switch-off frames are refused
+            // too. The board takes frames again, the operator resets the error.
+            if (c == 140) board::refuse_writes.store(true);
+            if (c == 200) board::refuse_writes.store(false);
+            if (c == 210) loop.reset_errors(0);
+        }
         if (c == kStreamTo) {   // close fully, on a part
             board::motor[7].blocked = true;
             board::motor[7].block_at = board::motor[7].pos - 0.5f;
@@ -138,6 +170,35 @@ static std::vector<std::string> run(bool refused = false) {
     return board::log;
 }
 
+// The biggest change of a joint's target from one command to the next while the targets
+// stream (before a motor goes silent), in that joint's speed caps. `joint` gets the joint.
+static double biggest_step_in_caps(int* joint) {
+    static const uint8_t ff7[7] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const RtLoopConfig defaults;
+    double last[7] = {};
+    bool seen[7] = {};
+    double biggest = 0.0;
+    for (const auto& s : board::sent) {
+        if (!s.from_loop_thread || s.cycle < kStreamFrom || s.cycle >= kSilentAt) continue;
+        if (s.can_id < 1 || s.can_id > 6) continue;
+        if (std::memcmp(s.data, ff7, 7) == 0 && s.data[7] >= 0xFB) continue;   // no command
+        const size_t j = s.can_id;
+        const double q = uint_to_float(static_cast<uint16_t>((s.data[0] << 8) | s.data[1]), -12.5f, 12.5f, 16);
+        if (seen[j]) {
+            const double d = (q > last[j] ? q - last[j] : last[j] - q) / defaults.max_pos_delta_per_cycle[j - 1];
+            if (d > biggest) {
+                biggest = d;
+                *joint = static_cast<int>(j);
+            }
+        }
+        seen[j] = true;
+        last[j] = q;
+    }
+    return biggest;
+}
+// Two counts of a motor's position (25 rad in 65535) on the smallest speed cap (0.02 rad).
+static constexpr double kRounding = 0.05;
+
 static uint64_t fnv(uint64_t h, const std::string& s) {
     for (unsigned char ch : s) {
         h ^= ch;
@@ -167,12 +228,22 @@ static std::vector<std::string> record_of(const std::vector<std::string>& frames
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
-    const bool refused = mode == "--dump" && argc > 3 && std::string(argv[3]) == "refused";
-    const std::vector<std::string> frames = run(refused);
+    const bool option = mode == "--dump" || mode == "--write";
+    const std::string name = argc > (option ? 3 : 2) ? argv[option ? 3 : 2] : "";
+    if (name != "" && name != "faults" && name != "refused") {
+        std::fprintf(stderr, "test_dk1_frames: no run '%s' (faults, refused, or none)\n", name.c_str());
+        return 2;
+    }
+    const Run which = name == "faults" ? Run::kFaults : name == "refused" ? Run::kRefused : Run::kPlain;
+    const std::vector<std::string> frames = run(which);
+    int joint = 0;
+    const double biggest = biggest_step_in_caps(&joint);
     if (mode == "--dump" && argc > 2) {
         std::ofstream f(argv[2]);
         for (const auto& l : frames) f << l << "\n";
         std::printf("test_dk1_frames: %zu frames written\n", frames.size());
+        // For compare_dk1_frames.sh: the biggest step, in speed caps, and its joint.
+        std::printf("biggest-step %.2f %d\n", biggest, joint);
         return 0;
     }
     const std::vector<std::string> rec = record_of(frames);
@@ -182,15 +253,37 @@ int main(int argc, char** argv) {
         std::printf("test_dk1_frames: golden record of %zu frames written\n", frames.size());
         return 0;
     }
-    std::printf("test_dk1_frames\n");
+    std::printf("test_dk1_frames%s%s\n", name.empty() ? "" : " ", name.c_str());
+    if (which == Run::kRefused) {
+        // The rule itself, on every machine type: after the cycles in which the board took
+        // no frame, no joint is asked for more than its speed cap in a cycle.
+        if (board::refused < kRefusedTo - kRefusedFrom) {
+            std::fprintf(stderr, "  the board refused %d writes: the run did not happen as written\n", board::refused);
+            return 1;
+        }
+        if (biggest > 1.0 + kRounding) {
+            std::fprintf(stderr,
+                         "  after the board took no frame for %d cycles, joint %d is asked for %.2f times\n"
+                         "  its speed cap in one cycle. It must go on from the last target it was sent.\n",
+                         kRefusedTo - kRefusedFrom, joint, biggest);
+            return 1;
+        }
+        std::printf("  no joint is asked for more than its speed cap in a cycle (the most: %.2f, joint %d)\n",
+                    biggest, joint);
+    }
 #if !defined(__x86_64__)
     std::printf("  ran %zu frames, not compared: the golden record is from an x86-64 machine\n", frames.size());
     return 0;
 #else
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_dk1_frames <golden>\n");
+        std::fprintf(stderr, "usage: test_dk1_frames <golden> [faults|refused]\n");
         return 2;
     }
+    // Whose record it is compared with.
+    const char* of = which == Run::kRefused
+        ? "in the record of this run (dk1_frames_refused.golden, from the loop that first went on\n"
+          "  from the last target sent)"
+        : "from the loop of 190b09e";
     std::ifstream f(argv[1]);
     std::vector<std::string> want;
     for (std::string l; std::getline(f, l);) want.push_back(l);
@@ -203,10 +296,10 @@ int main(int argc, char** argv) {
         const std::string b = i < want.size() ? want[i] : "(nothing)";
         if (a == b) continue;
         std::fprintf(stderr,
-                     "  a DK1 gets other frames than from the loop of 190b09e.\n"
+                     "  a DK1 gets other frames than %s.\n"
                      "  first difference in record line %zu: now '%s', golden '%s'\n"
                      "  frames up to there:\n",
-                     i + 1, a.c_str(), b.c_str());
+                     of, i + 1, a.c_str(), b.c_str());
         const size_t end = i == 0 ? 0 : i * 50;
         for (size_t k = end >= 60 ? end - 60 : 0; k < end && k < frames.size(); ++k) {
             std::fprintf(stderr, "    %5zu %s\n", k + 1, frames[k].c_str());
@@ -214,7 +307,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "  compare two builds frame by frame with --dump <file> and diff.\n");
         return 1;
     }
-    std::printf("  %zu frames and their send times equal the loop of 190b09e: PASS\n", frames.size());
+    std::printf("  %zu frames and their send times equal %s: PASS\n", frames.size(),
+                which == Run::kRefused ? "the record of this run" : "the loop of 190b09e");
     return 0;
 #endif
 }
