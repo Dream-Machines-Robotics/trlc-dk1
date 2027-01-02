@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <time.h>
 
+#include "latest.h"
+
 namespace trlc {
 
 struct PerfSnapshot {
@@ -32,10 +34,7 @@ public:
             reset_requested_.store(false, std::memory_order_relaxed);
             stats_ = PerfSnapshot{};
             sum_ = 0.0;
-            uint64_t s = seq_.load(std::memory_order_relaxed);
-            seq_.store(s + 1, std::memory_order_release);
-            snap_ = PerfSnapshot{};
-            seq_.store(s + 2, std::memory_order_release);
+            snap_.publish(stats_);
             ring_head_.store(0, std::memory_order_release);
             reset_ack_.fetch_add(1, std::memory_order_release);
         }
@@ -59,11 +58,7 @@ public:
         else                        bin = 5;
         ++stats_.histogram[static_cast<size_t>(bin)];
 
-        // Write snapshot under seqlock
-        uint64_t s = seq_.load(std::memory_order_relaxed);
-        seq_.store(s + 1, std::memory_order_release);  // odd = writing
-        snap_ = stats_;
-        seq_.store(s + 2, std::memory_order_release);  // even = done
+        snap_.publish(stats_);
 
         // Write to ring buffer
         ring_[ring_head_.load(std::memory_order_relaxed) % RING_SIZE] = static_cast<float>(cycle_us);
@@ -71,17 +66,7 @@ public:
     }
 
     // Called from Python thread (non-blocking)
-    PerfSnapshot snapshot() const {
-        PerfSnapshot result;
-        for (int attempt = 0; attempt < 100; ++attempt) {
-            uint64_t s1 = seq_.load(std::memory_order_acquire);
-            if (s1 & 1) continue;  // writer in progress
-            result = snap_;
-            uint64_t s2 = seq_.load(std::memory_order_acquire);
-            if (s1 == s2) return result;
-        }
-        return result;  // best effort
-    }
+    PerfSnapshot snapshot() const { return snap_.read(); }
 
     // Copy recent cycle times into caller buffer, return count copied
     size_t read_ring(float* out, size_t max_count) const {
@@ -125,9 +110,7 @@ private:
     PerfSnapshot stats_;
     double sum_ = 0.0;
 
-    // Seqlock-protected snapshot
-    alignas(64) PerfSnapshot snap_;
-    alignas(64) std::atomic<uint64_t> seq_{0};
+    Latest<PerfSnapshot> snap_;
 
     // Ring buffer
     static constexpr size_t RING_SIZE = 16384;
